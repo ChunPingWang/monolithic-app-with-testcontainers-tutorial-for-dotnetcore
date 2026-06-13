@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit & Architecture tests (no Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10 RC
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+          include-prerelease: true
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build --no-restore --configuration Release
+
+      - name: Architecture tests
+        run: dotnet test tests/Architecture.Tests/Architecture.Tests.csproj --no-build --configuration Release
+
+      - name: Domain & Application tests (per module)
+        run: |
+          for proj in \
+            tests/Product.Domain.Tests \
+            tests/Product.Application.Tests \
+            tests/Payment.Domain.Tests \
+            tests/Payment.Application.Tests \
+            tests/Inventory.Domain.Tests \
+            tests/Inventory.Application.Tests ; do
+            dotnet test "$proj" --no-build --configuration Release
+          done
+
+      - name: End-to-end (Testing-Lite)
+        run: dotnet test tests/EndToEnd.Tests/EndToEnd.Tests.csproj --no-build --configuration Release
+
+      - name: BDD (Reqnroll)
+        run: dotnet test tests/Bdd.Tests/Bdd.Tests.csproj --no-build --configuration Release
+
+  integration:
+    name: Testcontainers integration (PR + nightly)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10 RC
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+          include-prerelease: true
+
+      - name: Restore + Build
+        run: dotnet build --configuration Release
+
+      - name: Run Testcontainers-backed integration tests
+        env:
+          DOCKER_INTEGRATION_TESTS: '1'
+        run: |
+          for proj in \
+            tests/Product.Infrastructure.Tests \
+            tests/Payment.Infrastructure.Tests \
+            tests/Inventory.Infrastructure.Tests ; do
+            dotnet test "$proj" --no-build --configuration Release
+          done

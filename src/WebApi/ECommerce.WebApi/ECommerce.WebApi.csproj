@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="MediatR" />
+    <PackageReference Include="FluentValidation" />
+    <PackageReference Include="FluentValidation.DependencyInjectionExtensions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Modules\Product\Product.Module\Product.Module.csproj" />
+    <ProjectReference Include="..\..\Modules\Payment\Payment.Module\Payment.Module.csproj" />
+    <ProjectReference Include="..\..\Modules\Inventory\Inventory.Module\Inventory.Module.csproj" />
+    <ProjectReference Include="..\..\Infrastructure\Infrastructure.Web\Infrastructure.Web.csproj" />
+  </ItemGroup>
+
+</Project>

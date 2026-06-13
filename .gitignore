@@ -1,0 +1,57 @@
+# .NET build output
+bin/
+obj/
+out/
+
+# Visual Studio / Rider / VSCode
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Test results
+[Tt]est[Rr]esult*/
+TestResults/
+*.coverage
+*.coveragexml
+coverage*.xml
+*.trx
+
+# Rider / ReSharper
+_ReSharper*/
+*.DotSettings.user
+
+# NuGet
+*.nupkg
+*.snupkg
+.nuget/
+packages/
+
+# Logs / runtime
+*.log
+[Ll]ogs/
+*.pid
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# Local env / secrets
+.env
+.env.*
+appsettings.Development.json
+appsettings.Local.json
+secrets.json
+
+# JetBrains / EditorConfig overrides
+*.code-workspace
+
+# Reqnroll generated code-behind (regenerated from .feature on build)
+*.feature.cs
+
+# Build cache
+.artifacts/
