@@ -571,6 +571,96 @@ public async Task Failed_publish_keeps_row_unprocessed_so_next_cycle_retries()
 這個測試 **必須** 用真實 PostgreSQL — Mock 的 DbContext 不會展現「row 真的還在」
 這個關鍵行為。
 
+#### 模式 7：Contract Test — 同一套契約守 Fake 與 Real 不分裂
+
+> 「我的測試在 InMemory 跑都過，上線後才發現 EF 行為不一樣」 — 這是測試替身最
+> 致命的陷阱。**Contract Test** 用「同一份測試碼跑兩種實作」來消除這個風險。
+
+每個 Outbound Port 有一個 **抽象 contract 基底**：
+
+```csharp
+// tests/TestInfrastructure/Contracts/OrderWriteRepositoryContract.cs
+public abstract class OrderWriteRepositoryContract : PortContractBase
+{
+    protected abstract Task<IOrderWriteRepository> CreateRepositoryAsync();
+
+    [Fact]
+    public async Task Round_trip_preserves_all_OrderLines_with_their_Money_amounts()
+    {
+        EnsureRunnable();
+        var repo = await CreateRepositoryAsync();
+        var order = BuildOrder(quantity: 3, unitPrice: 25.50m, currency: "TWD");
+
+        await repo.AddAsync(order);
+        await repo.SaveChangesAsync();
+
+        var loaded = await repo.GetAsync(order.Id);
+        loaded!.Lines[0].UnitPrice.Should().Be(new Money(25.50m, "TWD"),
+            "Money's Amount AND Currency must both survive the round trip — " +
+            "dropping currency is the classic 'tests pass, prod corrupts data' bug");
+    }
+    // ... 6 個 [Fact] 涵蓋 GetByUnknownId / Status / Lines / Money / SaveChanges 冪等性
+}
+```
+
+兩種 Adapter 各繼承一次：
+
+```csharp
+// tests/Product.Application.Tests/Contracts/InMemoryOrderRepositoryContractTests.cs
+// → 跑 InMemory fake，不需要 Docker
+public sealed class InMemoryOrderRepositoryContractTests : OrderWriteRepositoryContract
+{
+    protected override Task<IOrderWriteRepository> CreateRepositoryAsync()
+        => Task.FromResult<IOrderWriteRepository>(new InMemoryOrderRepository());
+}
+
+// tests/Product.Infrastructure.Tests/Contracts/EfOrderRepositoryContractTests.cs
+// → 跑 EF Core + Testcontainers PostgreSQL，Docker-gated
+public sealed class EfOrderRepositoryContractTests : OrderWriteRepositoryContract, IAsyncLifetime
+{
+    private PostgreSqlContainer? _pg;
+    protected override bool RequiresDocker => true;
+
+    public async ValueTask InitializeAsync() { _pg = new PostgreSqlBuilder().Build(); ... }
+
+    protected override async Task<IOrderWriteRepository> CreateRepositoryAsync()
+    {
+        var db = new ProductDbContext(/* 指向 _pg 容器 */);
+        await db.Database.EnsureCreatedAsync();
+        return new EfOrderRepository(db);
+    }
+}
+```
+
+xUnit 自動把 base class 的 `[Fact]` 在每個 derived class 上各跑一輪：
+
+| Adapter | 跑契約測試 | 何時跑 |
+|---------|----------|-------|
+| `InMemoryOrderRepository` | ✅ 6 facts | 每次 `dotnet test`（無 Docker 也跑） |
+| `EfOrderRepository` | ✅ 同樣 6 facts | `DOCKER_INTEGRATION_TESTS=1` 時跑 |
+
+**只要兩邊行為分裂，相同的 fact 在其中一邊會 fail**。例如：
+
+- InMemory 把 `Money.Currency` 完整存進 Dictionary，EF 因為 mapping 漏設 `HasColumnName`
+  把幣別欄位掛掉 → `Round_trip_preserves_..._Money_amounts` 在 EF 測試失敗
+- InMemory 對未知 key 回 `null`，EF 因 query 寫錯丟例外 → `Get_for_unknown_id_returns_null`
+  在 EF 測試失敗
+
+**這就是 Contract Test 的價值**：強迫 fake 跟真實實作對齊，**測試替身不再是
+self-fulfilling prophecy**。
+
+本專案目前對兩個 Port 套用 Contract Test：
+
+| Port | 契約位置 | 跑兩遍的測試數 |
+|------|--------|--------------|
+| `IOrderWriteRepository` | `tests/TestInfrastructure/Contracts/OrderWriteRepositoryContract.cs` | 6 |
+| `ICachePort` | `tests/TestInfrastructure/Contracts/CachePortContract.cs` | 5 |
+
+要新增更多 Port 的 contract，只要：
+1. 寫一個繼承 `PortContractBase` 的 abstract class，定義 `[Fact]` 與抽象工廠方法
+2. 在 `Product.Application.Tests/Contracts/` 加 InMemory 子類
+3. 在 `Product.Infrastructure.Tests/Contracts/` 加 Real（Testcontainers）子類
+
 ---
 
 ## 環境準備與 5 分鐘上手
@@ -598,7 +688,7 @@ cd monolithic-app-with-testcontainers-tutorial-for-dotnetcore
 # 編譯 + 跑全部測試（無 Docker 也能跑大部分）
 dotnet build
 dotnet test
-# → 預期：78 passed, 12 skipped, 0 failed
+# → 預期：89 passed, 23 skipped, 0 failed
 # → Skipped 是 Testcontainers 測試（需 Docker）
 
 # 啟動 WebApi
@@ -690,10 +780,10 @@ tests/
                  ╱  ╲           E2E + BDD (7)
                 ╱ 少 ╲          全鏈路，無 Docker
                ╱──────╲
-              ╱        ╲        Testcontainers Integration (12)
+              ╱        ╲        Testcontainers Integration (23)
              ╱  中等    ╲       真實 PG / Redis（Docker-gated）
             ╱──────────╲
-           ╱            ╲       Domain + Application (49)
+           ╱            ╲       Domain + Application (60)
           ╱    大量      ╲      + Architecture (26)
          ╱────────────────╲     純記憶體，毫秒級
 ```
@@ -702,17 +792,17 @@ tests/
 |---------|------|---------|-----------|
 | `Architecture.Tests` | 26 | 0 | 模組邊界 / 層級依賴方向 / 命名規約 |
 | `Product.Domain.Tests` | 14 | 0 | Order 狀態機、Money 計算 |
-| `Product.Application.Tests` | 6 | 0 | PlaceOrderCommand Handler + DomainEventCollector 邏輯 |
+| `Product.Application.Tests` | 17 | 0 | PlaceOrderCommand + DomainEventCollector + **InMemory Contract Tests** |
 | `Payment.Domain.Tests` | 7 | 0 | Payment 聚合根、冪等性規則 |
 | `Payment.Application.Tests` | 5 | 0 | ProcessPayment Handler + Outbox 契約 |
 | `Inventory.Domain.Tests` | 9 | 0 | Stock 聚合根、StockAllocationService |
 | `Inventory.Application.Tests` | 4 | 0 | DeductInventory + 200 執行緒並發測試 |
-| `Product.Infrastructure.Tests` | — | 6 | EF Core 對應、Redis Cache、SaveChangesInterceptor |
+| `Product.Infrastructure.Tests` | — | 17 | EF / Redis / SaveChangesInterceptor + **Real-adapter Contract Tests** |
 | `Payment.Infrastructure.Tests` | — | 4 | EF Idempotency unique index、Outbox crash-recovery |
 | `Inventory.Infrastructure.Tests` | — | 2 | Redis 分散式鎖（TTL、release token） |
 | `EndToEnd.Tests` | 5 | 0 | HTTP → MediatR → 全 BC → Completed |
 | `Bdd.Tests` | 2 | 0 | Reqnroll Gherkin 場景 |
-| **總計** | **78** | **12** | |
+| **總計** | **89** | **23** | |
 
 ---
 
@@ -816,7 +906,7 @@ public class Order
 ## 學習建議
 
 1. **先讀 `testcontainers-monolith-dotnet.md`** — 完整教程文件（中文，14 章）
-2. **跑 `dotnet test`** — 確認 78 個測試都過
+2. **跑 `dotnet test`** — 確認 89 個測試都過
 3. **打開 `src/Modules/Product/Product.Domain/Model/Order.cs`** — 看一個完整的 Aggregate Root
 4. **打開 `tests/Product.Domain.Tests/OrderAggregateTests.cs`** — 看怎麼測 Domain
 5. **打開 `tests/EndToEnd.Tests/HappyPathTests.cs`** — 看怎麼用 WebApplicationFactory 測全鏈路
