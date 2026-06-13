@@ -1,801 +1,788 @@
-# ECommerce 模組化單體應用 — 從零開始學
+# 用 DDD 把單體應用做漂亮 — 一份可執行的教學
 
-> 一個 **可實際運行的教學工程**，把 DDD、模組化單體、CQRS、Outbox、Hexagonal Architecture、Testcontainers
-> 等概念用 .NET 10 RC + ASP.NET Core 9 + MediatR 完整串起來。每個概念都對應到具體
-> 程式碼路徑與測試，可以邊讀邊跑邊改。
+> **這份程式碼在教四件事：**
+>
+> 1. **單體應用為什麼值得學** — 為什麼不該一開始就走微服務
+> 2. **用 DDD 的概念切出 Bounded Context** — 三個團隊住一個屋簷下還能各做各的
+> 3. **用 Event Bus 在 Bounded Context 之間傳訊** — 模組間不直接呼叫對方
+> 4. **用 Testcontainers 寫真實基礎設施的測試** — 不再靠 Mock 自欺欺人
+>
+> 所有概念都對應到具體檔案與測試，可以 clone 下來跑、可以改、可以拆。
 
 ---
 
 ## 目錄
 
-1. [這份專案在教什麼？](#這份專案在教什麼)
-2. [環境準備](#環境準備)
-3. [5 分鐘上手](#5-分鐘上手)
-4. [專案地圖](#專案地圖)
-5. [核心概念逐一拆解](#核心概念逐一拆解)
-6. [六章節學習路徑](#六章節學習路徑)
-7. [實際執行 WebApi](#實際執行-webapi)
-8. [測試金字塔](#測試金字塔)
-9. [常見初學者誤區](#常見初學者誤區)
-10. [專有名詞表](#專有名詞表)
-11. [延伸閱讀](#延伸閱讀)
+1. [為什麼學單體應用？](#為什麼學單體應用)
+2. [DDD 的核心問題：如何切 Bounded Context？](#ddd-的核心問題如何切-bounded-context)
+3. [這個專案的三個 Bounded Context](#這個專案的三個-bounded-context)
+4. [Event Bus：為什麼模組間不直接呼叫對方？](#event-bus為什麼模組間不直接呼叫對方)
+5. [Testcontainers：用真實基礎設施寫測試](#testcontainers用真實基礎設施寫測試)
+6. [環境準備與 5 分鐘上手](#環境準備與-5-分鐘上手)
+7. [專案目錄導覽](#專案目錄導覽)
+8. [DDD 戰術設計實作對照](#ddd-戰術設計實作對照)
+9. [測試金字塔](#測試金字塔)
+10. [常見初學者誤區](#常見初學者誤區)
+11. [專有名詞表](#專有名詞表)
 
 ---
 
-## 這份專案在教什麼？
+## 為什麼學單體應用？
 
-想像一間小公司有 3 個團隊（商品、支付、庫存），各自寫自己的程式碼，但因為公司還
-不大，把全部塞在 **一個部署單元**裡。怎麼讓他們同住一個屋簷下、又保持各自獨立、
-未來人多了還能拆成微服務？
+> 「微服務」是 2014 年之後的流行詞，但 **單體應用沒有過時** — 它是大部分公司
+> 真正適合的起點。
 
-這就是 **模組化單體（Modular Monolith）**。本專案用一個電商下單流程示範它：
+### 微服務的真實成本
+
+一個典型的微服務系統需要：
+
+- **分散式追蹤**（OpenTelemetry / Jaeger）
+- **服務發現**（Consul / Eureka）
+- **API Gateway**（Kong / Envoy）
+- **訊息中介者**（Kafka / RabbitMQ）
+- **跨服務認證**（mTLS、SPIFFE）
+- **分散式交易補償**（Saga）
+- **每個服務各自的 CI/CD pipeline**
+- **多個資料庫的備份與監控**
+
+**這些都不是業務邏輯**。是運維稅。一個 5 人團隊每天花一半時間維護它，就不要再
+寫產品了。
+
+### 模組化單體：先別跨機器，先把界線畫好
+
+**Modular Monolith** 的主張：
 
 ```
-使用者下單 (POST /api/orders)
-       │
-       ▼
-   [商品模組]  建立 Order Aggregate（DDD 聚合根）
-       │      狀態：Created
-       │
-       │  ── OrderCreatedEvent ───→ [支付模組]
-       │                                │
-       │                                │  扣款（StubGateway）
-       │                                │  從 Vault 拿 API Key
-       │                                │  上傳收據到 MinIO
-       │                                │  狀態：Succeeded
-       │                                │
-       │  ←── PaymentCompletedEvent ────┘
-       │              │
-       │              ▼
-       │         [庫存模組]  Redis 分散式鎖 → 扣庫存
-       │              │
-       │  ←── InventoryDeductedEvent ───┘
-       │
-       ▼
-   [商品模組]  Order.MarkPaid() → Order.Complete()
-              狀態：Completed
+✅ 一個部署單元（一隻 .exe / 一個容器）
+✅ 一個資料庫（schema 分開即可）
+✅ 一個 CI/CD pipeline
+✅ 進程內事件傳遞（無網路、無序列化失敗、無 broker）
+
+但是：
+✅ 每個模組各自完整（Domain / Application / Infrastructure）
+✅ 模組之間不直接呼叫對方的 class
+✅ 模組之間只透過「公開契約」（Integration Event）對話
+✅ 跨模組依賴由 NetArchTest 強制檢查
 ```
 
-沿路會遇到 **真實系統的痛點**：
+**好處**：
+- **如果未來真的需要拆**，模組界線已經畫好，把某個模組搬出去變微服務 → 改的是
+  Adapter，不是 Domain
+- **如果不需要拆**（事實上大部分公司都不需要），不用付運維稅
 
-| 痛點 | 本專案怎麼解 | 對應檔案 |
-|------|------------|---------|
-| 跨模組事件怎麼傳？ | MediatR `INotification` + `IPublisher` | `SharedKernel.Contracts/Events/` |
-| 進程崩潰會丟事件嗎？ | **Outbox Pattern** — 事件與業務狀態同交易寫 DB | `Persistence/PaymentOutbox.cs` |
-| 同一筆事件處理兩次怎辦？ | **Idempotency Key** + Outbox `ProcessedAt` 標記 | `ProcessPaymentCommandHandler.cs` |
-| 領域事件如何自動派送？ | **SaveChangesInterceptor** + `DomainEventCollector` | `Persistence/DomainEventDispatchInterceptor.cs` |
-| 多執行緒同時扣庫存如何避免超賣？ | **Redis 分散式鎖**（Lua 釋放腳本，防誤刪別人的鎖） | `Lock/RedisLockAdapter.cs` |
-| 跨模組事件處理器執行順序保證？ | 把必要資料放進事件 payload（不靠順序） | `PaymentCompletedEvent.cs` (Lines 欄位) |
-| API 沒做認證就上線了？ | Keycloak JWT + `FailShutHandler`（沒設定就拒絕一切） | `Auth/KeycloakAuthExtensions.cs` |
-| 寫測試還要 Docker？ | InMemory Fakes + Testcontainers opt-in | `tests/TestInfrastructure/Fakes/` |
-| 模組界線會被破壞嗎？ | **NetArchTest** 守門員：26 條規則 | `tests/Architecture.Tests/` |
+> 這個專案就是這個哲學的範例。可以執行、可以測、可以證明：**模組界線比部署
+> 邊界更值得投資**。
 
 ---
 
-## 環境準備
+## DDD 的核心問題：如何切 Bounded Context？
 
-### 必裝
+### Bounded Context 是什麼？
 
-| 工具 | 用途 | 安裝方式 |
-|------|------|---------|
-| **.NET 10 RC SDK** (`10.0.100-rc.1`) | 編譯 + 跑測試 | https://dotnet.microsoft.com/download/dotnet/10.0 |
-| **Git** | 取代專案 | macOS 內建 |
+**Bounded Context（限界上下文）** 是 DDD 的核心概念。它是一個「領域語言一致的
+範圍」。在這個範圍裡：
 
-### 選裝（跑 Testcontainers 整合測試才需要）
+- 同一個詞 → 同一個意思
+- 同一個概念 → 同一個 class
 
-| 工具 | 用途 | 安裝方式 |
-|------|------|---------|
-| **Docker / Podman / Colima** | 啟動 PostgreSQL / Redis / Keycloak 等容器 | Docker Desktop 或 `brew install colima` |
+**跨越這個範圍時**，同樣的詞可能代表完全不同的東西。例：
 
-> 如果沒裝 Docker，整合測試會 **自動 Skip**（DockerProbe.cs 偵測 socket）。
-> 純單元測試 + E2E（InMemory 模式）+ BDD 都不需要 Docker。
+| 詞 | 商品 BC | 支付 BC | 庫存 BC |
+|----|---------|---------|---------|
+| **Order** | 一個訂單聚合根，有狀態流轉 | 「Order 引用」(`OrderRef`)，只是個 ID | 「OrderId」，用來查要扣什麼 |
+| **Product** | 完整的 Product 實體 | 不存在（payment 不認識 product） | 一個 `ProductRef`（庫存 SKU 的關聯 ID） |
+| **Amount** | `Money(Amount, Currency)` 商品金額 | `Money(Amount, Currency)` 支付金額 | 不存在 |
 
-### 驗證環境
-
-```bash
-dotnet --version           # 應顯示 10.0.100-rc.x
-dotnet --list-sdks         # 確認 10.0 在列表中
-```
-
----
-
-## 5 分鐘上手
-
-```bash
-# 1. 編譯（會自動下載 NuGet 套件）
-dotnet build
-
-# 2. 跑全部測試（無 Docker 也能跑大部分）
-dotnet test
-
-# 3. 啟動 WebApi
-dotnet run --project src/WebApi/ECommerce.WebApi
-
-# 4. 在另一個終端機探索 API
-curl http://localhost:5099/health         # → {"status":"ok"}
-curl http://localhost:5099/               # → modules list
-curl http://localhost:5099/openapi/v1.json | head -20
-```
-
-> **預期：** 步驟 2 顯示 `78 passed, 12 skipped, 0 failed`。Skipped 全是需要 Docker 的測試。
-
----
-
-## 專案地圖
-
-```
-src/                                  ← 生產程式碼
-├── SharedKernel/                     ← 跨模組共用的「契約」與「Domain 基礎」
-│   ├── SharedKernel.Domain/          ← 純 Domain 概念：IAggregateRoot, Money, IOutbox
-│   └── SharedKernel.Contracts/       ← 模組對話用的整合事件 + MediatR Behaviors
-│
-├── Modules/                          ← 三個獨立模組（未來可拆成微服務）
-│   ├── Product/
-│   │   ├── Product.Domain/           ← Order/Product Aggregate, Domain Events
-│   │   ├── Product.Application/      ← CQRS Handlers, Mappers（純應用邏輯）
-│   │   ├── Product.Infrastructure/   ← EF Core, Redis, ES, MinIO 適配器
-│   │   └── Product.Module/           ← 模組 DI 註冊入口
-│   ├── Payment/
-│   │   ├── Payment.Domain/           ← Payment Aggregate, IdempotencyKey
-│   │   ├── Payment.Application/      ← ProcessPaymentCommand 等
-│   │   ├── Payment.Infrastructure/   ← VaultSecretProvider, StubGateway, Outbox
-│   │   └── Payment.Module/
-│   └── Inventory/
-│       ├── Inventory.Domain/         ← Stock Aggregate, IDistributedLock
-│       ├── Inventory.Application/    ← DeductInventoryCommand 等
-│       ├── Inventory.Infrastructure/ ← RedisLockAdapter, SemaphoreLockAdapter
-│       └── Inventory.Module/
-│
-├── Infrastructure/
-│   └── Infrastructure.Web/           ← Keycloak JWT + StubAuthHandler
-│
-└── WebApi/
-    └── ECommerce.WebApi/             ← Minimal API host（組裝所有模組）
-        ├── Program.cs                ← 唯一的 entry point
-        ├── Endpoints/                ← REST endpoints
-        └── appsettings.json
-
-tests/
-├── *.Domain.Tests/                   ← 純單元測試，no I/O
-├── *.Application.Tests/              ← NSubstitute mock Ports
-├── *.Infrastructure.Tests/           ← Testcontainers 整合測試（Docker-gated）
-├── EndToEnd.Tests/                   ← WebApplicationFactory + InMemory Fakes
-├── Bdd.Tests/                        ← Reqnroll Gherkin 場景
-├── Architecture.Tests/               ← NetArchTest 模組邊界守門員
-└── TestInfrastructure/               ← 共用 Fakes + DockerProbe
-```
-
-### 為什麼每個模組要拆 4 層？
-
-| 層 | 做什麼 | 不能依賴什麼 |
-|----|--------|------------|
-| **.Domain** | 純業務規則（Aggregate、Value Object、Port 介面定義） | EF Core / MediatR / ASP.NET Core / 其他模組 |
-| **.Application** | 用例（Command/Query Handler）、Event 處理 | EF Core / ASP.NET Core / **自己的 Infrastructure** |
-| **.Infrastructure** | 外部資源實作（EF Core DbContext、Redis client） | 其他模組的 Infrastructure |
-| **.Module** | DI 註冊入口（`services.AddProductModule()`） | — |
-
-這就是 **Hexagonal Architecture（六角形架構）**：Domain 在中心，Infrastructure
-在外圈，靠 Port（介面）連接。Domain 永遠不知道資料庫存在 — 它只認 `IOrderWriteRepository`。
-
-> 上面這些規則由 `tests/Architecture.Tests` 用 `NetArchTest.Rules` **強制**。
-> 如果你把 EF Core 引入 Domain，CI 立刻紅燈。試試看：在 Order.cs 加 `using Microsoft.EntityFrameworkCore;` → 跑 Architecture.Tests → 立刻看到 `Domain_layer_must_not_depend_on_*` 失敗。
-
----
-
-## 核心概念逐一拆解
-
-每個小節都附「在程式碼哪裡看」的指引。建議用 IDE 邊開檔案邊讀。
-
-### 1. Value Object（值物件）
-
-> **「兩個 100 元相等嗎？」** → Value Object 用值比較，不用 reference。
-
-```csharp
-// src/SharedKernel/SharedKernel.Domain/ValueObjects/Money.cs
-public sealed record Money(decimal Amount, string Currency)
-{
-    public Money Add(Money other) { /* 拒絕幣別不同 */ }
-    public static Money operator +(Money l, Money r) => l.Add(r);
-}
-```
-
-關鍵：用 `record` 自動生成 value-based equality。`new Money(100, "TWD") == new Money(100, "TWD")` 是 `true`。
-
-### 2. Aggregate Root（聚合根）
-
-> Aggregate Root 是 **一致性邊界**：保證業務不變量不被破壞。
+**同一個「Order」字眼，在三個 BC 裡是三個不同的 class**：
 
 ```csharp
 // src/Modules/Product/Product.Domain/Model/Order.cs
+public sealed class Order : IAggregateRoot   // 完整聚合根，有 Lines + Status
+{
+    public OrderId Id { get; private set; }
+    public OrderStatus Status { get; private set; }
+    ...
+}
+
+// src/Modules/Payment/Payment.Domain/Model/PaymentIds.cs
+public readonly record struct OrderRef(Guid Value);   // 只是個 ID
+
+// src/Modules/Inventory/Inventory.Domain/Model/StockIds.cs
+public readonly record struct ProductRef(Guid Value); // 連名字都不一樣
+```
+
+**這是 DDD 的關鍵領悟**：每個 BC 用自己最舒服的名字稱呼跨越邊界的東西。不要強迫
+所有模組共用一個「全公司通用 Order class」。
+
+### 如何識別 Bounded Context？
+
+不是憑直覺。問這三個問題：
+
+**1. 業務語言會在哪裡轉變？**
+
+- 在訂單模組裡，`Order.MarkPaid()` 是個有意義的動作。
+- 在支付模組裡，沒有「mark order paid」這個動作 — 只有「process payment for order ref」。
+- 不同的動詞 → 不同的 BC。
+
+**2. 不同的人負責不同的部分嗎？**
+
+- 商品模組可能由「電商團隊」維護
+- 支付模組可能由「金流團隊」維護（甚至公司外的服務商）
+- 庫存模組可能由「物流團隊」維護
+- 不同團隊 → 不同 BC。
+
+**3. 改動的節奏不同嗎？**
+
+- 新增促銷活動 → 改商品模組
+- 接新的支付通道 → 改支付模組
+- 倉庫遷移 → 改庫存模組
+- 改動原因不同 → 不同 BC。
+
+> 規則：**找變化的軸線。把每條軸線各自切成一個 BC**。這就是 Conway's Law 的
+> 應用 — 軟體結構應該反映組織結構。
+
+---
+
+## 這個專案的三個 Bounded Context
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                     單體應用（一個 .NET 進程）                       │
+│                                                                    │
+│  ┌──────────────┐         ┌──────────────┐         ┌────────────┐ │
+│  │ 商品 BC      │         │ 支付 BC      │         │ 庫存 BC    │ │
+│  │ Product      │         │ Payment      │         │ Inventory  │ │
+│  │              │         │              │         │            │ │
+│  │ - Order      │         │ - Payment    │         │ - Stock    │ │
+│  │ - Product    │         │ - Idempot.   │         │ - Stock    │ │
+│  │ - OrderStatus│         │ - Receipt    │         │   Level    │ │
+│  │ 狀態流轉      │         │ 冪等扣款      │         │ 並發保護    │ │
+│  └──────┬───────┘         └──────┬───────┘         └─────┬──────┘ │
+│         │                        │                        │       │
+│         │                        │                        │       │
+│         └──── Event Bus（MediatR INotification）──────────┘       │
+│              ↑                                                    │
+│              這條線是模組唯一的對話管道                              │
+│                                                                    │
+│  ┌────────────────────────────────────────────────────────────────┐│
+│  │           共用基礎設施（在 schema 分隔的同一個資料庫）           ││
+│  │  PostgreSQL  │  Redis  │  Elasticsearch  │  MinIO  │  Vault  ││
+│  └────────────────────────────────────────────────────────────────┘│
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### 商品 BC — `src/Modules/Product/`
+
+**核心模型**：`Order` 聚合根、`Product` 實體、`OrderStatus`（密封 record 階層）
+
+**負責**：
+- 接受下單請求
+- 維護訂單狀態機（Created → Paid → Completed）
+- 商品搜尋（Elasticsearch）
+- 商品圖片儲存（MinIO）
+
+**關鍵設計**：
+- 訂單狀態用 **sealed record 階層**：`OrderStatus.Created` / `Paid` / `Completed` / `Cancelled` / `Refunded`
+- 狀態流轉由 Aggregate 保護：`MarkPaid()` 只在 `Created` 狀態下合法
+
+### 支付 BC — `src/Modules/Payment/`
+
+**核心模型**：`Payment` 聚合根、`IdempotencyKey` 值物件、`PaymentStatus`
+
+**負責**：
+- 接收 `OrderCreatedEvent`，發起付款
+- 從 Vault 取得第三方支付 API Key
+- 透過 `IPaymentGateway` 扣款
+- 上傳付款憑證到 MinIO
+- **冪等性保護**：同一個 `IdempotencyKey` 重試不會扣兩次款
+
+**關鍵設計**：
+- 支付 BC **不認識 `Order`** — 只有 `OrderRef(Guid)`
+- 透過 **Outbox Pattern** 確保「扣款成功 + 事件發出」原子性
+
+### 庫存 BC — `src/Modules/Inventory/`
+
+**核心模型**：`Stock` 聚合根、`StockLevel` 值物件、`StockAllocationService`
+
+**負責**：
+- 接收 `PaymentCompletedEvent`，扣減庫存
+- 處理併發扣庫存的競爭
+- 庫存不足時發送 `InventoryDeductionFailedEvent`
+
+**關鍵設計**：
+- 庫存 BC **不認識 `Order`、也不認識 `Product`** — 只有 `ProductRef(Guid)`
+- 用 **Redis 分散式鎖**（Lua 釋放腳本）保護扣庫存原子性
+- `Stock` 有 EF Core 樂觀鎖（`RowVersion`）作為第二道保險
+
+### 三個 BC 對「訂單」的不同視角
+
+```csharp
+// 商品 BC 的視角：完整的訂單
 public sealed class Order : IAggregateRoot
 {
-    public static Order Create(BuyerId buyerId, IReadOnlyList<OrderLine> lines)
-    {
-        if (lines.Count == 0)
-            throw new DomainException("Order must contain at least one line.");
+    public OrderId Id { get; }
+    public BuyerId BuyerId { get; }
+    public OrderStatus Status { get; }
+    public Money TotalAmount { get; }
+    public IReadOnlyList<OrderLine> Lines { get; }
+    // 完整行為：Create / MarkPaid / Complete / Cancel / Refund
+}
 
-        var order = new Order { /* ... */ };
-        order._domainEvents.Add(
-            new OrderEvent.OrderCreated(order.Id, order.BuyerId, ...));
-        return order;
-    }
+// 支付 BC 的視角：只是一個 ID + 金額
+public readonly record struct OrderRef(Guid Value);
+public sealed class Payment { public OrderRef OrderId { get; } ... }
 
-    public void MarkPaid(PaymentId paymentId)
+// 庫存 BC 的視角：訂單根本不存在
+//（庫存只認 ProductRef，不認 Order）
+public readonly record struct ProductRef(Guid Value);
+```
+
+**重點**：每個 BC 都對訂單有 **它自己的理解** — 完全不需要共用一個「全公司通用」
+的 Order class。**這正是 DDD 的價值**。
+
+---
+
+## Event Bus：為什麼模組間不直接呼叫對方？
+
+### 反例：模組直接依賴
+
+```csharp
+// ❌ 錯誤示範
+public class PlaceOrderCommandHandler
+{
+    private readonly PaymentService _payment;  // ← 直接依賴 Payment 模組
+    private readonly InventoryService _inventory;  // ← 直接依賴 Inventory 模組
+
+    public async Task Handle(PlaceOrderCommand cmd)
     {
-        EnsureStatus(nameof(OrderStatus.Created), "paid");  // 狀態機規則
-        StatusType = nameof(OrderStatus.Paid);
-        _domainEvents.Add(new OrderEvent.OrderPaid(Id, paymentId));
+        await _payment.ProcessAsync(...);
+        await _inventory.DeductAsync(...);
     }
 }
 ```
 
-學習重點：
-- **靜態工廠方法** (`Order.Create`)：強制構造時就符合不變量
-- **私有 setter**：外界只能透過行為（method）改變狀態，不能直接賦值
-- **Domain Events**：行為發生時，把「發生了什麼」記在 `_domainEvents`
-- **狀態機保護**：`MarkPaid` 只在 `Created` 狀態合法，否則拋 `DomainException`
+問題：
+1. **編譯耦合**：改 Payment 的簽名，Product 也要改
+2. **沒有未來**：想把 Payment 拆成微服務？所有 Product 端的呼叫都要重寫
+3. **測試地獄**：要測 Order 流程，得 mock 三個服務的介面
+4. **單元混淆**：Product 為什麼要知道「庫存扣減的細節」？
 
-對應測試：`tests/Product.Domain.Tests/OrderAggregateTests.cs` 14 個案例。
-
-### 3. CQRS — Command vs Query
-
-> Command「改變狀態」，Query「讀取資料」。兩者用不同的程式路徑，職責清楚。
-
-本專案用 **MediatR** 把 Command/Query/Event 統一管線：
+### 正解：Event Bus（進程內事件）
 
 ```csharp
-// Command（會改變狀態）
-public sealed record PlaceOrderCommand(Guid BuyerId, IReadOnlyList<PlaceOrderLine> Lines)
-    : IRequest<Guid>;
-
-// Query（純讀）
-public sealed record SearchProductQuery(string? Keyword, ...) : IRequest<PagedResult<ProductSearchHit>>;
-
-// Notification（事件，一對多廣播）
-public sealed record OrderCreatedEvent(...) : INotification;
-```
-
-**Handler** 被 MediatR 自動發現：
-
-```csharp
-// src/Modules/Product/Product.Application/Commands/PlaceOrderCommandHandler.cs
+// ✅ Product 模組
 public sealed class PlaceOrderCommandHandler : IRequestHandler<PlaceOrderCommand, Guid>
 {
-    public async Task<Guid> Handle(PlaceOrderCommand command, CancellationToken ct)
+    public async Task<Guid> Handle(PlaceOrderCommand cmd, CancellationToken ct)
     {
-        var order = Order.Create(new BuyerId(command.BuyerId), lines);
-        await _orderRepo.AddAsync(order, ct);
-        await _orderRepo.SaveChangesAsync(ct);  // ← SaveChangesInterceptor 自動寫 outbox
-        await _outboxDispatcher.DispatchPendingAsync(ct);  // ← 派送 OrderCreatedEvent
+        var order = Order.Create(...);                    // 1. 業務動作
+        await _orderRepo.SaveChangesAsync(ct);            // 2. 儲存
+        await _outboxDispatcher.DispatchPendingAsync(ct); // 3. 派送事件（不知道誰會收）
         return order.Id.Value;
     }
 }
-```
 
-注意：Handler **沒有** 注入 `IPublisher`！事件派送是透過 Outbox 自動化的（下節說明）。
-
-### 4. Ports & Adapters（六角形架構）
-
-> Domain 定義 **要什麼**（Port），Infrastructure 提供 **怎麼做**（Adapter）。
-
-```csharp
-// Port：Domain 層定義介面，不關心實作
-// src/Modules/Product/Product.Domain/Ports/Outbound/IOrderWriteRepository.cs
-public interface IOrderWriteRepository
-{
-    Task<Order?> GetAsync(OrderId id, CancellationToken ct = default);
-    Task AddAsync(Order order, CancellationToken ct = default);
-    Task SaveChangesAsync(CancellationToken ct = default);
-}
-
-// Adapter（生產用）：EF Core 實作
-// src/Modules/Product/Product.Infrastructure/Persistence/EfOrderRepository.cs
-public sealed class EfOrderRepository : IOrderWriteRepository
-{
-    public EfOrderRepository(ProductDbContext db) { ... }
-    // 用 EF Core 真的寫入 PostgreSQL
-}
-
-// Adapter（測試用）：純記憶體
-// tests/TestInfrastructure/Fakes/Products/InMemoryOrderRepository.cs
-public sealed class InMemoryOrderRepository : IOrderWriteRepository
-{
-    private readonly ConcurrentDictionary<OrderId, Order> _orders = new();
-    // 用 Dictionary 假裝是資料庫
-}
-```
-
-切換靠 DI：生產環境註冊 `EfOrderRepository`，測試環境註冊 `InMemoryOrderRepository`。
-Handler 不知道也不在意。
-
-### 5. Integration Events（跨模組事件）
-
-> 模組 A 想告訴模組 B「我做了一件事」，**但不直接呼叫 B 的程式碼**。
-
-```csharp
-// src/SharedKernel/SharedKernel.Contracts/Events/OrderCreatedEvent.cs
-public sealed record OrderCreatedEvent(
-    Guid OrderId,
-    Guid BuyerId,
-    decimal TotalAmount,
-    string Currency,
-    IReadOnlyList<OrderLineItem> Lines) : IntegrationEvent;
-```
-
-每個模組 **註冊自己感興趣的事件 handler**：
-
-```csharp
-// src/Modules/Payment/Payment.Application/EventHandlers/OrderCreatedHandler.cs
+// ✅ Payment 模組
 public sealed class OrderCreatedHandler : INotificationHandler<OrderCreatedEvent>
 {
     public async Task Handle(OrderCreatedEvent notification, CancellationToken ct)
     {
-        // 訂單建立 → 觸發付款
+        // Payment 自己決定收到 OrderCreatedEvent 要做什麼
         await _sender.Send(new ProcessPaymentCommand(...), ct);
     }
 }
 ```
 
-MediatR 在 `IPublisher.Publish(evt)` 時會找到 **所有** `INotificationHandler<OrderCreatedEvent>` 並依序執行。
+Product 不知道有 Payment 存在。Payment 不知道有 Product 存在。它們只認識
+`OrderCreatedEvent` 這個 **共用契約**（定義在 `SharedKernel.Contracts`）。
 
-⚠️ **陷阱**：MediatR 不保證 handler 執行順序。如果 Payment 的 handler 比
-Inventory 的 handler 先跑，可能造成狀態錯亂。**本專案的解法**：把下游需要的資料
-直接放進事件 payload（如 `PaymentCompletedEvent.Lines`），不依賴 handler 順序。
+### MediatR 是 in-process 的事件總線
 
-### 6. Outbox Pattern — 為什麼直接 `Publish` 不夠？
+本專案用 **MediatR** 當事件總線：
 
-❌ **錯誤示範**：
+| MediatR 概念 | 用途 | 一對 | 範例 |
+|-------------|------|------|------|
+| `IRequest<T>` | Command / Query | 一對一 | `PlaceOrderCommand` |
+| `INotification` | Event | 一對多廣播 | `OrderCreatedEvent` |
+| `IRequestHandler<T,R>` | Command/Query 處理器 | 1 個 | `PlaceOrderCommandHandler` |
+| `INotificationHandler<T>` | Event 訂閱者 | N 個 | `OrderCreatedHandler`（Payment 一個、Inventory 一個） |
+| `ISender.Send()` | 派送 Command/Query | 等回應 | `await _sender.Send(...)` |
+| `IPublisher.Publish()` | 廣播 Event | 等所有訂閱者完成 | `await _publisher.Publish(...)` |
+
+### 模組訂閱事件的範例
+
+```
+OrderCreatedEvent 被發送
+   │
+   ├──→ Payment.OrderCreatedHandler     （觸發付款）
+   │        │
+   │        └─→ ProcessPaymentCommand → 扣款成功 → 發送 PaymentCompletedEvent
+   │
+   └──→ Inventory.OrderCreatedHandler   （可訂閱也可不訂閱）
+```
+
+```
+PaymentCompletedEvent 被發送
+   │
+   └──→ Inventory.PaymentCompletedHandler   （扣庫存）
+            │
+            └─→ DeductInventoryCommand → 扣減成功 → 發送 InventoryDeductedEvent
+
+InventoryDeductedEvent 被發送
+   │
+   └──→ Product.InventoryDeductedHandler   （完成訂單）
+            │
+            └─→ order.MarkPaid() → order.Complete()
+```
+
+**每個模組只認識自己的事件 + 從 SharedKernel 來的事件契約**。完全沒有跨模組
+的 class 引用。
+
+### 進階：Outbox Pattern 確保事件不丟
+
+直接 `_publisher.Publish(evt)` 有個風險：
 
 ```csharp
 await _repo.SaveChangesAsync(ct);            // 寫資料庫
-await _publisher.Publish(orderCreated, ct);  // ← 如果這之前進程崩潰，事件永遠丟了！
+await _publisher.Publish(evt, ct);           // ← 如果這之前進程崩潰，事件永遠丟了！
 ```
 
-✅ **正確做法**（Outbox Pattern）：
+**Outbox Pattern** 的解法：
 
 ```csharp
-// 1. 業務狀態 + 事件 row 在「同一個交易」寫入
-_outbox.Enqueue(eventType, json);  // 加入 EF Core 追蹤
-await _repo.SaveChangesAsync(ct);  // commit：訂單 + outbox row 一起 OR 一起回滾
+// 1. 事件先寫到 outbox 表（與業務狀態同交易）
+_outbox.Enqueue(eventType, payload);
+await _repo.SaveChangesAsync(ct);  // ← 業務狀態 + outbox row 一起 commit OR 一起 rollback
 
-// 2. 派送：讀 outbox 表，發送 MediatR 事件，標記 ProcessedAt
+// 2. 派送：讀 outbox 表，發出 MediatR 事件，標記 ProcessedAt
 await _dispatcher.DispatchPendingAsync(ct);
+
+// 3. 安全網：背景 OutboxProcessor 每 5 秒掃一次，重發未派送的 row
 ```
 
-如果第 2 步崩潰，沒關係 — 後台的 `OutboxProcessor` BackgroundService 每 5 秒掃一次，
-把 ProcessedAt 還是 null 的 row 重新發送。
+更進一步，本專案用 **EF Core SaveChangesInterceptor** 把 outbox 寫入自動化 —
+Handler 連 `_outbox.Enqueue` 都不用呼叫，Aggregate 加入 Domain Event 就會被
+攔截、轉成 Integration Event、寫入 outbox：
+
+```csharp
+// Handler 變得超乾淨
+var order = Order.Create(...);                    // 內部 _domainEvents.Add(OrderCreated)
+await _orderRepo.SaveChangesAsync(ct);            // ← Interceptor 自動寫 outbox
+await _outboxDispatcher.DispatchPendingAsync(ct); // ← 派送
+```
 
 對應檔案：
-- 生產者：`src/Modules/Payment/Payment.Infrastructure/Persistence/PaymentOutbox.cs`
-- 消費者：`src/Modules/Payment/Payment.Infrastructure/Persistence/PaymentOutboxDispatcher.cs`
-- 安全網：`src/Modules/Payment/Payment.Infrastructure/Persistence/OutboxProcessor.cs`
-- 測試：`tests/Payment.Application.Tests/OutboxAtLeastOnceContractTests.cs`（純單元）
-- 測試：`tests/Payment.Infrastructure.Tests/Persistence/OutboxCrashRecoveryTests.cs`（Docker）
+- 攔截器：`src/Modules/Product/Product.Infrastructure/Persistence/DomainEventDispatchInterceptor.cs`
+- 收集器：`src/SharedKernel/SharedKernel.Contracts/Events/DomainEventCollector.cs`
+- 對應策略：`src/Modules/Product/Product.Application/EventMappers/OrderDomainEventMapper.cs`
 
-### 7. SaveChangesInterceptor — 領域事件自動派送
+---
 
-第 6 點裡，handler 還是要 **手動** 呼叫 `_outbox.Enqueue(...)`。能不能再進一步？
+## Testcontainers：用真實基礎設施寫測試
 
-可以。**SaveChangesInterceptor** 攔截 EF Core 的 SaveChanges：
+### 為什麼不用 Mock？
 
 ```csharp
-// src/Modules/Product/Product.Infrastructure/Persistence/DomainEventDispatchInterceptor.cs
-public override ValueTask<InterceptionResult<int>> SavingChangesAsync(...)
-{
-    var aggregates = eventData.Context.ChangeTracker
-        .Entries<IAggregateRoot>()              // 找出所有變動的聚合根
-        .Where(e => e.Entity.DomainEvents.Count > 0)
-        .Select(e => e.Entity).ToList();
-
-    _collector.Collect(aggregates, _outbox);    // 撈出 DomainEvents → 對應 IntegrationEvent → 寫 outbox
-    return new(result);
-}
+// ❌ Mock 出來的 DbContext 永遠不會跑 SQL
+var ctx = new Mock<ProductDbContext>();
+ctx.Setup(c => c.Orders.AddAsync(...));
+// 測試通過 → 上線炸鍋（因為 EF 對應 bug 在 mock 下不會浮現）
 ```
 
-`DomainEventCollector` 負責 **mapping 策略**：
+**Mock 的本質**：它假設你寫的程式碼是對的。對於 **Domain 層**這沒問題（業務邏輯
+本來就應該脫離 I/O 來驗證）。但對於 **Infrastructure 層**，Mock 是自欺欺人：
 
-```csharp
-// src/Modules/Product/Product.Application/EventMappers/OrderDomainEventMapper.cs
-public IntegrationEvent? Map(IDomainEvent domainEvent) => domainEvent switch
-{
-    OrderEvent.OrderCreated created => new OrderCreatedEvent(...),
-    OrderEvent.OrderPaid _ => null,   // 純內部事件，不外洩
-    _ => null,
-};
-```
+| 你想驗證的 | Mock 能驗證？ | 真實基礎設施能驗證？ |
+|-----------|------------|-------------------|
+| EF Core mapping 寫得對 | ❌ | ✅ |
+| Redis Lua release script 邏輯正確 | ❌ | ✅ |
+| Postgres unique index 真的擋住重複插入 | ❌ | ✅ |
+| 容器啟動順序的 race condition | ❌ | ✅ |
+| connection string 解析 | ❌ | ✅ |
 
-於是 PlaceOrderCommandHandler 變得超乾淨：
+### Testcontainers 是什麼？
 
-```csharp
-public async Task<Guid> Handle(PlaceOrderCommand command, CancellationToken ct)
-{
-    var order = Order.Create(...);
-    await _orderRepo.AddAsync(order, ct);
-    await _orderRepo.SaveChangesAsync(ct);  // ← Interceptor 自動寫 outbox row
-    await _outboxDispatcher.DispatchPendingAsync(ct);  // ← 派送
-    return order.Id.Value;
-}
-```
-
-Handler 完全 **不知道** OrderCreatedEvent 的存在。它只負責「建立 Order」這個業務動作。
-事件派送變成基礎設施的細節。這就是 DDD 教科書上的標準寫法。
-
-對應測試：
-- `tests/Product.Application.Tests/DomainEventToOutboxFlowTests.cs`（純單元，驗證 collector 邏輯）
-- `tests/Product.Infrastructure.Tests/Persistence/SaveChangesInterceptorTests.cs`（Docker，驗證 EF 鉤點）
-
-### 8. Idempotency Key — 同一筆付款被觸發兩次怎辦？
-
-```csharp
-// src/Modules/Payment/Payment.Application/Commands/ProcessPaymentCommandHandler.cs
-public async Task<Guid> Handle(ProcessPaymentCommand command, CancellationToken ct)
-{
-    var existing = await _repo.GetByIdempotencyKeyAsync(command.IdempotencyKey, ct);
-    if (existing is not null)
-        return existing.Id.Value;  // ← 同一個 key 找到了就直接回傳，不再扣款
-
-    // 否則正常流程
-    var payment = Payment.Initiate(...);
-    ...
-}
-```
-
-且 `IdempotencyKey` 在 DB 上有 **unique index**：
-
-```csharp
-// Payment.Infrastructure/Persistence/PaymentDbContext.cs
-b.Property(p => p.IdempotencyKey).IsRequired().HasMaxLength(128);
-b.HasIndex(p => p.IdempotencyKey).IsUnique();  // ← DB 層也擋
-```
-
-雙保險：應用層查到就 short-circuit；如果應用層因 race condition 沒查到，DB 也會拒
-絕第二次插入。對應測試：`tests/Payment.Infrastructure.Tests/Persistence/EfPaymentRepositoryTests.cs`。
-
-### 9. Redis 分散式鎖（防超賣）
-
-100 個併發請求要扣 100 個庫存，怎麼不超賣？
-
-```csharp
-// src/Modules/Inventory/Inventory.Application/Commands/DeductInventoryCommandHandler.cs
-foreach (var item in command.Items.OrderBy(i => i.ProductId))  // ← 排序避免死鎖
-{
-    var handle = await _lock.AcquireAsync($"stock:{item.ProductId}", ...);
-    if (handle is null) { /* 取鎖失敗，回報 */ return false; }
-    handles.Add(handle);
-}
-
-// 安全地扣
-foreach (var item in ordered)
-{
-    var stock = await _repo.GetByProductAsync(...);
-    _allocation.Allocate(stock, item.Quantity);  // 內部會檢查 Available >= quantity
-}
-```
-
-**Redis 鎖的關鍵**：釋放時要用 Lua script 比對 token，避免誤刪別人的鎖：
-
-```csharp
-// src/Modules/Inventory/Inventory.Infrastructure/Lock/RedisLockAdapter.cs
-private const string ReleaseScript = @"
-    if redis.call('GET', KEYS[1]) == ARGV[1] then
-        return redis.call('DEL', KEYS[1])
-    else
-        return 0
-    end";
-```
-
-(若沒有 token 檢查，可能釋放的是另一個 client 因 TTL 過期重新取得的鎖。)
-
-對應測試：
-- `tests/Inventory.Application.Tests/SemaphoreLockConcurrencyTests.cs`（**200 個請求 vs 100 庫存，零超賣**）
-- `tests/Inventory.Infrastructure.Tests/Lock/RedisLockAdapterTests.cs`（Docker：TTL、鎖釋放）
-
-### 10. 認證：Keycloak / StubAuthHandler / FailShutHandler
-
-```csharp
-// src/Infrastructure/Infrastructure.Web/Auth/KeycloakAuthExtensions.cs
-if (useStub)         // 測試：StubAuthHandler 永遠回傳已認證
-    ...
-else if (authority)  // 生產：真實 Keycloak JWT 驗證
-    ...
-else                 // 沒設定：FailShutHandler 全部拒絕 ← 安全預設！
-    ...
-```
-
-⚠️ **重要設計**：沒設定 Keycloak 時 **預設拒絕**（不是允許）。這是 fail-shut 設計 —
-忘記設定 IdP 時不會無聲無息變成公開 API。
-
-對應測試：`tests/EndToEnd.Tests/AuthorizationTests.cs` — 證明沒開 stub 時 `/api/orders` 真的回 401。
-
-### 11. Testcontainers — 用真實基礎設施跑整合測試
+**Testcontainers** 是一個 .NET 套件，在測試生命週期裡啟動真實的 Docker 容器：
 
 ```csharp
 // tests/Product.Infrastructure.Tests/Persistence/EfOrderRepositoryTests.cs
 public sealed class EfOrderRepositoryTests : IAsyncLifetime
 {
     private PostgreSqlContainer? _pg;
+    private ProductDbContext? _db;
 
     public async ValueTask InitializeAsync()
     {
-        if (!DockerProbe.IsAvailable) return;  // ← 沒 Docker 就跳過
-        _pg = new PostgreSqlBuilder().Build();
-        await _pg.StartAsync();  // ← 啟動真實的 PostgreSQL 容器
-        ...
+        _pg = new PostgreSqlBuilder().Build();    // 1. 啟動 PostgreSQL 容器
+        await _pg.StartAsync();
+        _db = new ProductDbContext(...);
+        await _db.Database.EnsureCreatedAsync();   // 2. 建 schema
     }
 
-    [DockerFact]  // 自訂屬性：DockerProbe 偵測，沒 Docker 就 Skip
-    public async Task Add_then_get_round_trips_order_and_lines() { ... }
+    public async ValueTask DisposeAsync()
+    {
+        await _db!.DisposeAsync();
+        await _pg!.DisposeAsync();                 // 3. 測試結束銷毀容器
+    }
+
+    [DockerFact]
+    public async Task Add_then_get_round_trips_order_and_lines()
+    {
+        // 跑真實 SQL！
+        var repo = new EfOrderRepository(_db!);
+        await repo.AddAsync(order);
+        await repo.SaveChangesAsync();
+        // ... 驗證真的寫進去了
+    }
 }
 ```
 
-**為何重要？** Mock 出來的 DB 永遠不會發現「你寫的 EF 對應有 bug」。
-Testcontainers 啟動一個真實 PostgreSQL，跑你的 EF Core code，發現真實 SQL 問題。
+### 本專案的 Testcontainers 模式
 
-對應檔案：`tests/TestInfrastructure/Docker/DockerProbe.cs`（偵測邏輯）、`tests/TestInfrastructure/Docker/DockerFactAttribute.cs`（Skip 屬性）。
-
-### 12. NetArchTest — 自動守護架構規則
+#### 模式 1：DockerProbe — 偵測 Docker 是否可用
 
 ```csharp
-// tests/Architecture.Tests/DomainPurityTests.cs
-[Fact]
-public void Product_Domain_must_not_reference_EFCore_or_MediatR_or_AspNetCore()
+// tests/TestInfrastructure/Docker/DockerProbe.cs
+public static class DockerProbe
 {
-    var result = Types.InAssembly(ModuleAssemblies.ProductDomain)
-        .Should()
-        .NotHaveDependencyOnAny(
-            "Microsoft.EntityFrameworkCore",
-            "MediatR",
-            "Microsoft.AspNetCore")
-        .GetResult();
+    public static bool IsAvailable => _available.Value;
+    public const string SkipReason = "Container integration tests are opt-in. " +
+        "Set DOCKER_INTEGRATION_TESTS=1 (and ensure Docker/Podman + network access).";
 
-    result.IsSuccessful.Should().BeTrue(...);
+    private static bool Probe()
+    {
+        var optIn = Environment.GetEnvironmentVariable("DOCKER_INTEGRATION_TESTS");
+        if (optIn is not "1" and not "true" and not "TRUE") return false;
+        // 真正去探 Docker socket
+        return ProbeUnixSocket() || ProbeWindowsPipe();
+    }
 }
 ```
 
-26 條規則涵蓋：
-- Domain 純淨（不依賴框架）
-- 模組間 Domain 不互相依賴
-- Application 不能依賴自己模組的 Infrastructure（單向流動）
-- Adapter 必須實作 Port
-- Handler 必須以 `Handler` 結尾命名
+**為什麼要 opt-in？** Testcontainers 第一次啟動會去 pull `testcontainers/ryuk`
+（資源清理 sidecar），可能要幾分鐘。本地開發時你不會想每次跑測試都等這個。
+所以預設 skip，需要時用 `DOCKER_INTEGRATION_TESTS=1` 啟用。
 
-CI 跑這些 → 任何違反都 fail。**不靠團隊紀律，靠工具守衛**。
+#### 模式 2：DockerFactAttribute — 條件式 Skip
+
+```csharp
+// tests/TestInfrastructure/Docker/DockerFactAttribute.cs
+public sealed class DockerFactAttribute : Xunit.FactAttribute
+{
+    public DockerFactAttribute()
+    {
+        if (!DockerProbe.IsAvailable)
+            Skip = DockerProbe.SkipReason;
+    }
+}
+```
+
+整個專案的 Testcontainers 測試都用 `[DockerFact]` 而不是 `[Fact]`。沒 Docker
+時 xUnit 直接 mark Skipped，不會浪費時間嘗試啟動容器。
+
+#### 模式 3：IAsyncLifetime — 每個測試類別獨立容器
+
+xUnit v3 的 `IAsyncLifetime` 在「測試類別實例化前」呼叫 `InitializeAsync`，
+在「實例銷毀時」呼叫 `DisposeAsync`。容器啟動是慢操作（~3 秒），所以一個測試
+類別共用一個容器，類別內所有測試共享，類別之間獨立。
+
+#### 模式 4：對稱的 InMemory Fake — 本地開發不需要 Docker
+
+對應每個 Port，有兩種實作：
+
+```
+ICachePort                    （Domain 層的介面）
+   ├──→ RedisCacheAdapter      （真實實作，正式環境 + Testcontainers）
+   └──→ InMemoryCacheAdapter   （測試用，純 Dictionary）
+```
+
+```csharp
+// tests/TestInfrastructure/Fakes/Products/InMemoryCacheAdapter.cs
+public sealed class InMemoryCacheAdapter : ICachePort
+{
+    private readonly ConcurrentDictionary<string, string> _store = new();
+    public Task<T?> GetAsync<T>(string key, ...) where T : class => ...;
+    public Task SetAsync<T>(string key, T value, ...) where T : class => ...;
+    public Task RemoveAsync(string key, ...) => ...;
+}
+```
+
+**測試金字塔分工**：
+- **Domain / Application 層的測試** → 用 InMemory Fake（毫秒級）
+- **Infrastructure 層的測試** → 用 Testcontainers（驗證真實 SQL / Redis 命令）
+- **E2E 測試** → 用 InMemory Fake 跑全鏈路（快、可在 CI 跑、不需要 Docker）
+
+#### 模式 5：WebApplicationFactory + InMemory 全鏈路
+
+```csharp
+// tests/EndToEnd.Tests/Fixtures/ECommerceWebFactory.cs
+public sealed class ECommerceWebFactory : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.ConfigureTestServices(services =>
+        {
+            // 把所有 Outbound Port 換成 InMemory Fake
+            services.RemoveAll<IProductWriteRepository>();
+            services.AddSingleton<IProductWriteRepository>(Products);
+            services.RemoveAll<IPaymentWriteRepository>();
+            services.AddSingleton<IPaymentWriteRepository>(Payments);
+            // ... 包含 Outbox 與 Dispatcher
+        });
+    }
+}
+```
+
+E2E 測試直接呼叫 `POST /api/orders` HTTP endpoint → 走完 Product → Payment → Inventory →
+回到 Product 的完整事件鏈 → 訂單狀態變成 `Completed`。**沒有任何 Docker**。
+
+#### 模式 6：Testcontainers 整合測試的 OutboxCrashRecovery
+
+證明 Outbox Pattern 真的能撐住崩潰：
+
+```csharp
+// tests/Payment.Infrastructure.Tests/Persistence/OutboxCrashRecoveryTests.cs
+[DockerFact]
+public async Task Failed_publish_keeps_row_unprocessed_so_next_cycle_retries()
+{
+    var publisher = Substitute.For<IPublisher>();
+    var callCount = 0;
+    publisher
+        .When(p => p.Publish(Arg.Any<INotification>(), ...))
+        .Do(_ =>
+        {
+            callCount++;
+            if (callCount == 1) throw new InvalidOperationException("transient broker outage");
+        });
+
+    outbox.Enqueue(new PaymentCompletedEvent(...));
+    await _db.SaveChangesAsync();        // 寫入真實 PG
+
+    await dispatcher.DispatchPendingAsync();  // 第一次：publish 失敗
+    // 用 fresh DbContext 驗證 row 還在
+    rowAfterFail.ProcessedAt.Should().BeNull();
+    rowAfterFail.Attempts.Should().Be(1);
+
+    await dispatcher.DispatchPendingAsync();  // 第二次：publish 成功
+    rowAfterRecover.ProcessedAt.Should().NotBeNull();
+}
+```
+
+這個測試 **必須** 用真實 PostgreSQL — Mock 的 DbContext 不會展現「row 真的還在」
+這個關鍵行為。
 
 ---
 
-## 六章節學習路徑
+## 環境準備與 5 分鐘上手
 
-對應教程文件 `testcontainers-monolith-dotnet.md`。建議按順序讀對應的測試與程式碼：
+### 必裝
 
-### 第一章：Solution 骨架
-- 28 個專案組成、層次依賴
-- `Directory.Packages.props` 集中管理 NuGet 版本
-- MediatR + ValidationBehavior + LoggingBehavior 管線
-- **看這裡**：`src/SharedKernel/`、`tests/Architecture.Tests/`
+| 工具 | 版本 | 用途 |
+|------|------|------|
+| **.NET 10 RC SDK** | `10.0.100-rc.1` 或更新 | 編譯 + 跑測試 |
+| **Git** | 任意 | 版本控制 |
 
-### 第二章：商品模組 — Domain & CQRS
-- Order Aggregate + Sealed Record Hierarchy（OrderStatus、OrderEvent）
-- PlaceOrderCommand + SearchProductQuery
-- EF Core / Redis / Elasticsearch / MinIO 五個 Adapter
-- **看這裡**：`src/Modules/Product/`、`tests/Product.*.Tests/`
+### 選裝（跑 Testcontainers 測試才需要）
 
-### 第三章：支付模組 — INotificationHandler & Outbox
-- OrderCreatedHandler → ProcessPaymentCommand
-- Idempotency Key（DB unique index + 應用層查詢）
-- Vault 取 API Key → Stub Gateway 扣款 → MinIO 上傳收據
-- **Outbox Pattern 完整實作**
-- **看這裡**：`src/Modules/Payment/`、`tests/Payment.*.Tests/`
+| 工具 | 用途 |
+|------|------|
+| **Docker / Podman / Colima** | 啟動真實 PostgreSQL / Redis 等容器 |
 
-### 第四章：庫存模組 — 併發控制
-- Stock Aggregate + Concurrency Token（樂觀鎖）
-- PaymentCompletedHandler → DeductInventoryCommand
-- Redis 分散式鎖（Lua 釋放腳本）+ SemaphoreSlim Fallback
-- **看這裡**：`src/Modules/Inventory/`、`tests/Inventory.*.Tests/`
-
-### 第五章：全鏈路整合 E2E
-- ECommerceWebFactory（InMemory 模式，無需 Docker）
-- Happy Path：POST /api/orders → Completed
-- Saga 補償：庫存不足/Gateway 拒絕 的補償邏輯
-- **看這裡**：`tests/EndToEnd.Tests/`
-
-### 第六章：模組邊界 & 進階
-- NetArchTest 26 條規則
-- Reqnroll BDD Gherkin 場景
-- GitHub Actions CI workflow
-- **看這裡**：`tests/Architecture.Tests/`、`tests/Bdd.Tests/`、`.github/workflows/ci.yml`
-
----
-
-## 實際執行 WebApi
-
-### 最簡單：什麼都不裝，純啟動
+### 5 分鐘上手
 
 ```bash
+# Clone
+git clone git@github.com:ChunPingWang/monolithic-app-with-testcontainers-tutorial-for-dotnetcore.git
+cd monolithic-app-with-testcontainers-tutorial-for-dotnetcore
+
+# 編譯 + 跑全部測試（無 Docker 也能跑大部分）
+dotnet build
+dotnet test
+# → 預期：78 passed, 12 skipped, 0 failed
+# → Skipped 是 Testcontainers 測試（需 Docker）
+
+# 啟動 WebApi
 dotnet run --project src/WebApi/ECommerce.WebApi --urls "http://localhost:5099"
+
+# 在另一個終端機探索
+curl http://localhost:5099/health         # {"status":"ok"}
+curl http://localhost:5099/               # 模組列表
+curl http://localhost:5099/api/orders -X POST -H "Content-Type: application/json" -d '{...}'
+# → 401 Unauthorized （fail-shut 設計）
 ```
 
-- `/health` 回傳 `{"status":"ok"}`
-- `/openapi/v1.json` 回傳 API schema
-- `/api/orders` 會回 **401**（沒設定 Keycloak）
+### 啟用 Testcontainers 測試
 
-這是 **fail-shut** 設計的證明：沒設定認證 → 受保護 endpoint 全部拒絕。
-
-### 進階：接真實 PostgreSQL + Redis + Keycloak
-
-編輯 `src/WebApi/ECommerce.WebApi/appsettings.Development.json`：
-
-```json
-{
-  "ConnectionStrings": {
-    "DefaultConnection": "Host=localhost;Database=ecommerce;Username=postgres;Password=password"
-  },
-  "Redis": { "Configuration": "localhost:6379" },
-  "Elasticsearch": { "Uri": "http://localhost:9200" },
-  "Minio": {
-    "Endpoint": "localhost:9000",
-    "AccessKey": "minioadmin",
-    "SecretKey": "minioadmin"
-  },
-  "Vault": {
-    "Address": "http://localhost:8200",
-    "Token": "dev-token"
-  },
-  "Keycloak": {
-    "Authority": "http://localhost:8080/realms/ecommerce",
-    "Audience": "ecommerce-api"
-  }
-}
+```bash
+DOCKER_INTEGRATION_TESTS=1 dotnet test tests/Product.Infrastructure.Tests/
 ```
 
-啟動容器（用 docker-compose 或單獨 docker run）。每個模組的 `Add*Infrastructure`
-**只在對應的連線字串存在時** 才註冊 Adapter，所以可以漸進開啟。
+---
+
+## 專案目錄導覽
+
+```
+src/
+├── SharedKernel/                    ← 三個 BC 共用的契約 + 基礎概念
+│   ├── SharedKernel.Domain/         ← IAggregateRoot, Money, IOutbox（純 Domain 概念）
+│   └── SharedKernel.Contracts/      ← Integration Events + MediatR Behaviors
+│
+├── Modules/
+│   ├── Product/                     ← 商品 BC
+│   │   ├── Product.Domain/          ← Order/Product 聚合根 + Domain Event
+│   │   ├── Product.Application/     ← CQRS Handlers + 跨 BC 事件訂閱
+│   │   ├── Product.Infrastructure/  ← EF Core / Redis / ES / MinIO Adapter
+│   │   └── Product.Module/          ← 模組 DI 註冊入口
+│   ├── Payment/                     ← 支付 BC（同樣 4 層）
+│   └── Inventory/                   ← 庫存 BC（同樣 4 層）
+│
+├── Infrastructure/
+│   └── Infrastructure.Web/          ← Keycloak JWT + FailShutHandler
+│
+└── WebApi/
+    └── ECommerce.WebApi/            ← 唯一的 entry point
+
+tests/
+├── *.Domain.Tests/                  ← 純單元（Aggregate 行為驗證）
+├── *.Application.Tests/             ← Handler + NSubstitute Mock Ports
+├── *.Infrastructure.Tests/          ← Testcontainers 真實基礎設施驗證
+├── EndToEnd.Tests/                  ← WebApplicationFactory 全鏈路（無 Docker）
+├── Bdd.Tests/                       ← Reqnroll Gherkin 場景
+├── Architecture.Tests/              ← NetArchTest 模組邊界守門員
+└── TestInfrastructure/              ← Fakes + DockerProbe + DockerFactAttribute
+```
+
+### 為什麼每個 BC 都拆 4 層？
+
+| 層 | 做什麼 | 不能依賴 |
+|----|--------|---------|
+| **.Domain** | 純業務概念，定義 Port | EF / MediatR / ASP.NET / **其他 BC** |
+| **.Application** | 用例與事件處理 | EF / ASP.NET / **自己的 Infrastructure** |
+| **.Infrastructure** | 外部資源實作 Adapter | 其他 BC 的 Infrastructure |
+| **.Module** | DI 註冊入口 | — |
+
+**規則由 NetArchTest 強制**（`tests/Architecture.Tests/`）。CI 跑這 26 條規則 →
+任何違反立刻紅燈。**不靠團隊紀律，靠工具守衛**。
+
+---
+
+## DDD 戰術設計實作對照
+
+| DDD 概念 | 在程式碼裡找 | 範例 |
+|---------|------------|------|
+| **Aggregate Root** | `IAggregateRoot` 實作 | `Order`, `Payment`, `Stock` |
+| **Entity** | 有 ID 的可變物件 | `Product` |
+| **Value Object** | `record` 或 `record struct` | `Money`, `Quantity`, `OrderId`, `IdempotencyKey` |
+| **Domain Event** | `IDomainEvent` 實作 | `OrderEvent.OrderCreated`, `OrderEvent.OrderPaid` |
+| **Integration Event** | `IntegrationEvent` 繼承 | `OrderCreatedEvent`, `PaymentCompletedEvent` |
+| **Domain Service** | 純運算邏輯類別 | `PricingService`, `StockAllocationService` |
+| **Repository (Port)** | Domain 層介面 | `IOrderWriteRepository`, `IPaymentWriteRepository` |
+| **Repository (Adapter)** | Infrastructure 實作 | `EfOrderRepository`, `EfPaymentRepository` |
+| **Bounded Context** | 一個 `Modules/Xxx/` 資料夾 | `Product`, `Payment`, `Inventory` |
+| **Anti-Corruption Layer** | Mapper（domain → contract） | `OrderDomainEventMapper` |
 
 ---
 
 ## 測試金字塔
 
 ```
-                      ╱╲
-                     ╱  ╲           E2E + BDD (7)
-                    ╱ 少 ╲          WebApplicationFactory 全鏈路
-                   ╱──────╲
-                  ╱        ╲        Integration (12)
-                 ╱  中等    ╲       Testcontainers 真實基礎設施
-                ╱──────────╲
-               ╱            ╲       Unit (43) + Architecture (26)
-              ╱    大量      ╲      純記憶體，毫秒級
-             ╱────────────────╲
+                  ╱╲
+                 ╱  ╲           E2E + BDD (7)
+                ╱ 少 ╲          全鏈路，無 Docker
+               ╱──────╲
+              ╱        ╲        Testcontainers Integration (12)
+             ╱  中等    ╲       真實 PG / Redis（Docker-gated）
+            ╱──────────╲
+           ╱            ╲       Domain + Application (49)
+          ╱    大量      ╲      + Architecture (26)
+         ╱────────────────╲     純記憶體，毫秒級
 ```
 
-| 測試專案 | 測試數 | 速度 | 需要 Docker |
-|---------|--------|------|-----------|
-| `Architecture.Tests` | 26 | <100ms | ❌ |
-| `Product.Domain.Tests` | 14 | <200ms | ❌ |
-| `Product.Application.Tests` | 6 | <100ms | ❌ |
-| `Payment.Domain.Tests` | 7 | <30ms | ❌ |
-| `Payment.Application.Tests` | 5 | <100ms | ❌ |
-| `Inventory.Domain.Tests` | 9 | <30ms | ❌ |
-| `Inventory.Application.Tests` | 4 | <80ms | ❌ |
-| `Product.Infrastructure.Tests` | 6 (5 skipped + 1 SaveChangesInterceptor) | ~容器啟動時間 | ✅ |
-| `Payment.Infrastructure.Tests` | 4 | ~容器啟動時間 | ✅ |
-| `Inventory.Infrastructure.Tests` | 2 | ~容器啟動時間 | ✅ |
-| `EndToEnd.Tests` | 5 | <500ms | ❌ |
-| `Bdd.Tests` | 2 | <500ms | ❌ |
-| **總計** | **78 + 12 skipped** | | |
-
-### 跑全部測試（會跳過 Docker 測試）
-
-```bash
-dotnet test
-```
-
-### 啟用 Docker 整合測試
-
-```bash
-# 確保 docker / podman 可連線
-DOCKER_INTEGRATION_TESTS=1 dotnet test tests/Product.Infrastructure.Tests/
-```
-
-`DOCKER_INTEGRATION_TESTS=1` 是 opt-in 旗標 — 故意設定，避免本地誤跑長時間測試。
-
-### 只跑某一層
-
-```bash
-# 純 Domain（最快）
-dotnet test tests/Product.Domain.Tests/
-
-# 架構守門員
-dotnet test tests/Architecture.Tests/
-
-# 整合 E2E
-dotnet test tests/EndToEnd.Tests/
-
-# BDD Gherkin
-dotnet test tests/Bdd.Tests/
-```
+| 測試專案 | 通過 | Skipped | 在驗證什麼 |
+|---------|------|---------|-----------|
+| `Architecture.Tests` | 26 | 0 | 模組邊界 / 層級依賴方向 / 命名規約 |
+| `Product.Domain.Tests` | 14 | 0 | Order 狀態機、Money 計算 |
+| `Product.Application.Tests` | 6 | 0 | PlaceOrderCommand Handler + DomainEventCollector 邏輯 |
+| `Payment.Domain.Tests` | 7 | 0 | Payment 聚合根、冪等性規則 |
+| `Payment.Application.Tests` | 5 | 0 | ProcessPayment Handler + Outbox 契約 |
+| `Inventory.Domain.Tests` | 9 | 0 | Stock 聚合根、StockAllocationService |
+| `Inventory.Application.Tests` | 4 | 0 | DeductInventory + 200 執行緒並發測試 |
+| `Product.Infrastructure.Tests` | — | 6 | EF Core 對應、Redis Cache、SaveChangesInterceptor |
+| `Payment.Infrastructure.Tests` | — | 4 | EF Idempotency unique index、Outbox crash-recovery |
+| `Inventory.Infrastructure.Tests` | — | 2 | Redis 分散式鎖（TTL、release token） |
+| `EndToEnd.Tests` | 5 | 0 | HTTP → MediatR → 全 BC → Completed |
+| `Bdd.Tests` | 2 | 0 | Reqnroll Gherkin 場景 |
+| **總計** | **78** | **12** | |
 
 ---
 
 ## 常見初學者誤區
 
-### ❌ 誤區 1：「Domain 層直接用 EF Core Entity 就好啦」
+### ❌ 「Domain 直接用 EF Entity 就好」
 
 ```csharp
-// 錯誤示範
-public class Order  // 在 Product.Domain
+public class Order
 {
-    [Key] public Guid Id { get; set; }       // ← 框架污染
+    [Key] public Guid Id { get; set; }        // ← Domain 被 EF 污染
     [Required] public string Status { get; set; }
 }
 ```
 
-問題：Domain 模型不該認識 EF。應該 Domain 是純 POCO，由 Infrastructure 層的
-`IEntityTypeConfiguration<Order>` 做對應。本專案的 `OrderConfiguration.cs`
-是這個模式的範例。
+問題：Domain 認識 EF Core → Domain 就不能單獨測 → Domain 跟特定 ORM 綁死。
+解法：Domain 是純 POCO，由 Infrastructure 的 `IEntityTypeConfiguration<>` 做對應。
 
-### ❌ 誤區 2：「事件發出去就好，不用管收沒收到」
+### ❌ 「模組間共用一個 Order class 比較省事」
 
 ```csharp
-// 錯誤示範
+// SharedKernel/Order.cs  ← ❌ 別這樣
+public class Order { ... }
+// 三個 BC 都引用同一個 Order
+```
+
+問題：所有 BC 對「Order 是什麼」必須達成共識 → 改一個欄位三個 BC 都受影響 →
+回到了單體耦合的老路。
+解法：每個 BC **定義自己的 Order 觀點**。Product 有完整 Order；Payment 只有
+`OrderRef(Guid)`；Inventory 連 Order 都不認識。
+
+### ❌ 「事件發出去就好，不用管收沒收到」
+
+```csharp
 await db.SaveChangesAsync();
-await publisher.Publish(new OrderCreatedEvent(...));  // ← 進程死了就丟了
+await publisher.Publish(evt);  // ← 進程死了就丟了
 ```
 
-解法：Outbox Pattern（見上文「核心概念 6」）。
+解法：Outbox Pattern。事件先寫表（同交易），再非同步派送。背景 processor 是
+安全網。
 
-### ❌ 誤區 3：「測試裡用 Mock DB 就好」
+### ❌ 「測試裡 Mock DbContext 就好」
+
+問題：Mock 出來的 DbContext 不會跑真實 SQL，EF mapping bug 在生產才爆炸。
+解法：Domain / Application 層 Mock Port 沒問題；**Infrastructure 層測試
+必須用 Testcontainers**。
+
+### ❌ 「INotification handler 可以靠註冊順序控制」
+
+問題：MediatR 不保證跨 assembly 的順序。今天能跑，明天加新 handler 就壞。
+解法：把下游需要的資料放進事件 payload，不依賴順序。本專案 `PaymentCompletedEvent.Lines`
+就是這個解法。
+
+### ❌ 「Aggregate 直接 public set 就好」
 
 ```csharp
-// 錯誤示範
-var ctx = new Mock<DbContext>();  // 永遠不會發現 EF 對應 bug
-```
-
-問題：Mock 出來的 DbContext 不會跑真實 SQL，EF mapping 的 bug 在生產環境才爆炸。
-
-解法：Testcontainers 啟動真實 PostgreSQL，跑你的 code，看真實行為。**單元測試 Mock Port 可以，但 Adapter 的測試要 Testcontainers**。
-
-### ❌ 誤區 4：「模組之間直接 call 對方的 Service」
-
-```csharp
-// 錯誤示範
-public class OrderService
+public class Order
 {
-    public OrderService(PaymentService paymentService) { ... }  // ← 直接依賴
+    public OrderStatus Status { get; set; }  // ← 任何地方都可以亂改
 }
 ```
 
-問題：模組耦合死了，未來拆服務或單獨部署都做不到。
+問題：狀態不變量被破壞。任何人都能直接寫 `order.Status = Completed`，跳過所有
+業務檢查。
+解法：private set + 行為方法（`MarkPaid` / `Complete` / `Cancel`）。
 
-解法：透過 **Integration Event**（INotification）廣播，模組間不直接依賴對方的 class。`Architecture.Tests/ModuleBoundaryTests.cs` 強制這條規則。
+### ❌ 「分散式鎖直接 `lock(this)` 就好」
 
-### ❌ 誤區 5：「鎖直接 lock(this) 就好」
-
-```csharp
-// 錯誤示範
-lock (someObject) { stock.Deduct(quantity); }  // 多進程無效！
-```
-
-問題：`lock` 只在單一 .NET 進程內有效。多副本部署時各跑各的，照樣超賣。
-
-解法：分散式鎖（Redis / etcd / ZooKeeper）。本專案的 `RedisLockAdapter` 是
-範例 — 別忘了 release 用 Lua 比對 token 防誤刪。
-
-### ❌ 誤區 6：「沒設定 Keycloak 就沒認證，反正測試環境」
-
-```csharp
-// 錯誤的「fallback」設計
-if (no_auth_configured) AllowAll();  // ← 一忘記設定就上線，全公開
-```
-
-問題：忘記設定 IdP 比設定錯誤更危險 — 你以為有保護，其實沒有。
-
-解法：**fail-shut**。沒設定 → 全部拒絕。本專案的 `FailShutHandler` 是範例。
-
-### ❌ 誤區 7：「MediatR Notification handler 順序我可以靠註冊順序控制」
-
-問題：MediatR 不保證跨 assembly 的 handler 順序。今天能跑，明天加個新 handler 就壞。
-
-解法：把下游需要的資訊放進事件 payload。本專案的 `PaymentCompletedEvent.Lines` 是這個解法的範例 — 不靠 Inventory 比 Payment 先記下 snapshot，而是 Payment 把 Lines 直接傳給 Inventory。
+問題：`lock` 只在單一 .NET 進程內有效。多副本部署照樣超賣。
+解法：Redis / etcd / ZooKeeper 等分散式鎖。**釋放時要比對 token 防誤刪**。
 
 ---
 
@@ -803,54 +790,54 @@ if (no_auth_configured) AllowAll();  // ← 一忘記設定就上線，全公開
 
 | 詞 | 中文 | 解釋 |
 |----|------|------|
-| **Aggregate Root** | 聚合根 | DDD 概念：一致性邊界內的「總管」物件，外界只能透過它操作內部 entity |
-| **Adapter** | 適配器 | 實作 Port 介面、接外部系統的具體類別（如 `EfOrderRepository`） |
-| **Bounded Context** | 限界上下文 | DDD：一個有清楚邊界的領域子模型（≈ 一個模組） |
-| **CQRS** | — | Command Query Responsibility Segregation：讀寫分離 |
-| **DDD** | 領域驅動設計 | Domain-Driven Design：用業務語言設計軟體 |
-| **DI** | 依賴注入 | Dependency Injection：由容器提供物件依賴 |
-| **EF Core** | — | Entity Framework Core：.NET 的 ORM |
-| **Hexagonal Architecture** | 六角形架構 | 又稱 Ports & Adapters：Domain 在中心，Infrastructure 在外圍 |
-| **Idempotency** | 冪等性 | 同一操作做 1 次跟 N 次結果相同 |
-| **Integration Event** | 整合事件 | 模組對外宣布「我做了什麼」的事件 |
-| **MediatR** | — | .NET 的 in-process mediator 套件，統一 Command/Query/Notification 管線 |
-| **NetArchTest** | — | 用程式碼檢查架構規則的測試套件 |
-| **Outbox Pattern** | 收件匣模式 | 事件先寫表，再非同步派送，保證 at-least-once |
-| **Port** | 埠口 | Domain 層定義的抽象介面（如 `IOrderWriteRepository`） |
-| **Saga** | — | 跨服務的長交易補償流程 |
-| **Schema Isolation** | Schema 隔離 | 同一個 DB 不同 schema 分給不同模組（過渡期，未來可拆 DB） |
-| **Testcontainers** | — | 在測試啟動真實 Docker 容器（PostgreSQL、Redis 等）的套件 |
-| **Value Object** | 值物件 | 用值比較相等性的不可變物件（如 `Money`） |
+| **Aggregate** | 聚合 | 一群有共同生命週期的物件 |
+| **Aggregate Root** | 聚合根 | 聚合的對外唯一入口，保護一致性 |
+| **Anti-Corruption Layer** | 防腐層 | BC 邊界上的轉譯層，避免外部模型污染 |
+| **Bounded Context** | 限界上下文 | 領域語言一致的範圍 |
+| **CQRS** | 命令查詢分離 | 讀寫分兩條路徑 |
+| **DDD** | 領域驅動設計 | 用業務語言設計軟體 |
+| **Domain Event** | 領域事件 | BC 內部發生的事 |
+| **Entity** | 實體 | 有唯一身份、可變的物件 |
+| **Event Bus** | 事件匯流排 | 進程內或跨進程的事件派送機制 |
+| **Hexagonal Architecture** | 六角形架構 | Domain 在中心，Adapter 在外圍 |
+| **Idempotency** | 冪等 | 同一操作做 1 次跟 N 次結果相同 |
+| **Integration Event** | 整合事件 | BC 之間對外發送的事 |
+| **Modular Monolith** | 模組化單體 | 一個部署單元但內部模組化 |
+| **Outbox Pattern** | 收件匣模式 | 事件先寫表再非同步派送，保 at-least-once |
+| **Port / Adapter** | 埠 / 適配器 | Domain 定義介面，Infrastructure 提供實作 |
+| **Saga** | — | 跨服務長交易補償 |
+| **Schema Isolation** | Schema 隔離 | 同一 DB 不同 schema 給不同模組 |
+| **Testcontainers** | — | 測試啟動真實 Docker 容器 |
+| **Ubiquitous Language** | 統一語言 | BC 內部使用的領域語言 |
+| **Value Object** | 值物件 | 用值比較相等性的不可變物件 |
+
+---
+
+## 學習建議
+
+1. **先讀 `testcontainers-monolith-dotnet.md`** — 完整教程文件（中文，14 章）
+2. **跑 `dotnet test`** — 確認 78 個測試都過
+3. **打開 `src/Modules/Product/Product.Domain/Model/Order.cs`** — 看一個完整的 Aggregate Root
+4. **打開 `tests/Product.Domain.Tests/OrderAggregateTests.cs`** — 看怎麼測 Domain
+5. **打開 `tests/EndToEnd.Tests/HappyPathTests.cs`** — 看怎麼用 WebApplicationFactory 測全鏈路
+6. **打開 `tests/Architecture.Tests/ModuleBoundaryTests.cs`** — 看 BC 邊界怎麼用程式碼守衛
+7. **打開 `tests/Payment.Infrastructure.Tests/Persistence/OutboxCrashRecoveryTests.cs`** — 看 Testcontainers 怎麼驗證崩潰恢復
+8. **試著違反一條 Architecture 規則** — 比方說在 `Product.Domain` 加 `using Microsoft.EntityFrameworkCore;`，跑 `dotnet test tests/Architecture.Tests/` → 看 CI 怎麼罵你
+
+> **這份程式碼是教學工程，不是 toy example**。每個檔案、每個測試、每條規則
+> 都有它的理由。慢慢看，邊看邊改，邊改邊跑測試 — 那是最快的學習方法。
 
 ---
 
 ## 延伸閱讀
 
-- 教程原文：`testcontainers-monolith-dotnet.md`（中文，14 章節）
-- DDD 經典：Vaughn Vernon 《Implementing Domain-Driven Design》
-- Modular Monolith：Kamil Grzybek's blog（https://www.kamilgrzybek.com/blog/）
-- Outbox Pattern：microservices.io/patterns/data/transactional-outbox.html
-- MediatR：https://github.com/jbogard/MediatR
-- Testcontainers for .NET：https://dotnet.testcontainers.org
+- **DDD 原典**：Eric Evans《Domain-Driven Design》、Vaughn Vernon《Implementing DDD》
+- **Modular Monolith**：Kamil Grzybek's blog — https://www.kamilgrzybek.com/blog/
+- **Outbox Pattern**：https://microservices.io/patterns/data/transactional-outbox.html
+- **MediatR**：https://github.com/jbogard/MediatR
+- **Testcontainers for .NET**：https://dotnet.testcontainers.org
+- **NetArchTest**：https://github.com/BenMorris/NetArchTest
 
 ---
 
-## 改進路線圖（仍可深入）
-
-| 項目 | 目前狀態 | 為何值得做 |
-|------|---------|----------|
-| 把 Outbox + Interceptor 也鋪到 Payment / Inventory | Product 已完整示範 | 三個模組對稱才能教學一致 |
-| EF Core Migrations 取代 `EnsureCreatedAsync` | 測試用 EnsureCreated | 生產環境需要 migration |
-| Vault Database Secret Engine + lease renewal | 只示範靜態 secret | 真實密鑰輪替 |
-| `PaymentCompletedEvent.Lines` 帶 Currency | 單位幣別場景能跑 | 跨幣別場景會出錯 |
-| MediatR 決定性 publisher | 用 payload 繞過 | 加新 handler 時的穩定性 |
-| 清掉 `xUnit1051` 警告 | 15 個非阻塞警告 | 整潔度 |
-
----
-
-## 一句話總結
-
-> **這份程式碼把企業級 .NET 工程的好習慣全部串起來，可以執行、可以改、可以拆。
-> 它不是 toy example — 每個檔案、每個測試、每條架構規則都有它的理由。**
-
-慢慢看，試著違反一條規則，看 CI 怎麼罵你。那是最快的學習方法。
+授權：教學用途，自由 fork / clone / 改寫。
