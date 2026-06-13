@@ -17,13 +17,14 @@
 2. [DDD 的核心問題：如何切 Bounded Context？](#ddd-的核心問題如何切-bounded-context)
 3. [這個專案的三個 Bounded Context](#這個專案的三個-bounded-context)
 4. [Event Bus：為什麼模組間不直接呼叫對方？](#event-bus為什麼模組間不直接呼叫對方)
-5. [Testcontainers：用真實基礎設施寫測試](#testcontainers用真實基礎設施寫測試)
-6. [環境準備與 5 分鐘上手](#環境準備與-5-分鐘上手)
-7. [專案目錄導覽](#專案目錄導覽)
-8. [DDD 戰術設計實作對照](#ddd-戰術設計實作對照)
-9. [測試金字塔](#測試金字塔)
-10. [常見初學者誤區](#常見初學者誤區)
-11. [專有名詞表](#專有名詞表)
+5. [應用程式設計圖（循序 / 類別 / ER）](#應用程式設計圖)
+6. [Testcontainers：用真實基礎設施寫測試](#testcontainers用真實基礎設施寫測試)
+7. [環境準備與 5 分鐘上手](#環境準備與-5-分鐘上手)
+8. [專案目錄導覽](#專案目錄導覽)
+9. [DDD 戰術設計實作對照](#ddd-戰術設計實作對照)
+10. [測試金字塔](#測試金字塔)
+11. [常見初學者誤區](#常見初學者誤區)
+12. [專有名詞表](#專有名詞表)
 
 ---
 
@@ -375,6 +376,325 @@ await _outboxDispatcher.DispatchPendingAsync(ct); // ← 派送
 - 攔截器：`src/Modules/Product/Product.Infrastructure/Persistence/DomainEventDispatchInterceptor.cs`
 - 收集器：`src/SharedKernel/SharedKernel.Contracts/Events/DomainEventCollector.cs`
 - 對應策略：`src/Modules/Product/Product.Application/EventMappers/OrderDomainEventMapper.cs`
+
+---
+
+## 應用程式設計圖
+
+> 下面三張圖把前面講的概念變成可一眼看懂的視覺結構。GitHub 原生支援 Mermaid，
+> 直接在網頁上會自動 render。
+
+### 1. 循序圖 — Happy Path 下單流程
+
+從 `POST /api/orders` 到三個 BC 接力完成訂單，**事件鏈一路傳遞，HTTP 回應時整條鏈已完成**。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Buyer as 買家
+    participant API as WebApi
+    participant ProdH as Product<br/>PlaceOrderHandler
+    participant ProdDB as Product DB<br/>(orders+outbox)
+    participant Bus as MediatR<br/>Event Bus
+    participant PayH as Payment<br/>OrderCreatedHandler
+    participant PayCmd as ProcessPayment<br/>Handler
+    participant Vault
+    participant Gateway as StubGateway
+    participant MinIO
+    participant PayDB as Payment DB<br/>(payments+outbox)
+    participant InvH as Inventory<br/>PaymentCompletedHandler
+    participant InvCmd as DeductInventory<br/>Handler
+    participant Redis as Redis Lock
+    participant InvDB as Inventory DB<br/>(stocks)
+    participant ProdInvH as Product<br/>InventoryDeductedHandler
+
+    Buyer->>API: POST /api/orders (JWT)
+    API->>ProdH: PlaceOrderCommand
+    ProdH->>ProdH: Order.Create()<br/>raises OrderCreated 領域事件
+    ProdH->>ProdDB: SaveChanges<br/>(Interceptor 同交易寫 outbox row)
+    ProdH->>Bus: DispatchPendingAsync<br/>→ Publish OrderCreatedEvent
+
+    Bus->>PayH: 訂閱通知
+    PayH->>PayCmd: ProcessPaymentCommand<br/>(idempotency key)
+    PayCmd->>Vault: GetSecret(api-key)
+    Vault-->>PayCmd: API Key
+    PayCmd->>Gateway: Charge
+    Gateway-->>PayCmd: Success(provider_ref)
+    PayCmd->>MinIO: UploadReceipt
+    PayCmd->>PayCmd: payment.MarkSucceeded()
+    PayCmd->>PayDB: SaveChanges<br/>(同交易寫 outbox row)
+    PayCmd->>Bus: DispatchPendingAsync<br/>→ Publish PaymentCompletedEvent
+
+    Bus->>InvH: 訂閱通知
+    InvH->>InvCmd: DeductInventoryCommand
+    InvCmd->>Redis: AcquireAsync("stock:{productId}")
+    Redis-->>InvCmd: Lock Handle (token)
+    InvCmd->>InvDB: GetByProduct + Allocate
+    InvCmd->>InvDB: SaveChanges (RowVersion check)
+    InvCmd->>Redis: Lua Release(token)
+    InvCmd->>Bus: Publish InventoryDeductedEvent
+
+    Bus->>ProdInvH: 訂閱通知
+    ProdInvH->>ProdH: order.MarkPaid() +<br/>order.Complete()
+    ProdInvH->>ProdDB: SaveChanges
+    API-->>Buyer: 201 Created { orderId }
+```
+
+**關鍵設計細節**：
+- 步驟 4、14：`SaveChanges` 觸發 `DomainEventDispatchInterceptor`，把領域事件
+  寫進 outbox row — 業務資料 + outbox 行 **同一個交易** commit。
+- 步驟 5、15：`DispatchPendingAsync` 同步派送，讓 in-process 訂閱者立刻收到
+  → HTTP 回應前整條事件鏈已完成。
+- 步驟 17：Redis 鎖只擋同一個 productId 的併發；不同商品平行扣。
+- 步驟 18：EF Core `RowVersion` 樂觀鎖 — 萬一兩個進程同時拿到同一個鎖（不該發生
+  但保險），DB 也會擋下重複更新。
+
+---
+
+### 2. 類別圖 — DDD 戰術設計
+
+三個 BC 各自的聚合根、Value Object、Domain Event 與 Integration Event 對應關係。
+
+```mermaid
+classDiagram
+    direction LR
+
+    class IAggregateRoot {
+        <<interface>>
+        +DomainEvents: IReadOnlyList~IDomainEvent~
+        +ClearDomainEvents()
+    }
+    class IDomainEvent {
+        <<interface>>
+        +OccurredOn: DateTime
+    }
+    class IntegrationEvent {
+        <<abstract>>
+        +EventId: Guid
+        +OccurredOn: DateTime
+    }
+    class Money {
+        <<value object>>
+        +Amount: decimal
+        +Currency: string
+    }
+
+    %% ── Product BC ────────────────────
+    class Order {
+        +Id: OrderId
+        +BuyerId: BuyerId
+        +Status: OrderStatus
+        +TotalAmount: Money
+        +Lines: IReadOnlyList~OrderLine~
+        +Create(buyerId, lines) Order$
+        +MarkPaid(paymentId)
+        +Complete()
+        +Cancel(reason)
+    }
+    class OrderLine {
+        <<value object>>
+        +ProductId: ProductId
+        +Quantity: int
+        +UnitPrice: Money
+    }
+    class OrderStatus {
+        <<sealed record>>
+        Created
+        Paid
+        Completed
+        Cancelled
+        Refunded
+    }
+    class ProductEntity {
+        +Id: ProductId
+        +Sku: string
+        +Name: string
+        +Price: Money
+        +Create(sku, name, price) Product$
+    }
+    class OrderEvent {
+        <<sealed domain event>>
+        OrderCreated
+        OrderPaid
+        OrderCompleted
+        OrderCancelled
+    }
+    class OrderCreatedEvent {
+        +OrderId: Guid
+        +BuyerId: Guid
+        +TotalAmount: decimal
+        +Currency: string
+        +Lines: List~OrderLineItem~
+    }
+
+    %% ── Payment BC ────────────────────
+    class Payment {
+        +Id: PaymentId
+        +OrderId: OrderRef
+        +Amount: Money
+        +IdempotencyKey: string
+        +Status: PaymentStatus
+        +Initiate(orderRef, amount, key) Payment$
+        +MarkSucceeded(receiptKey)
+        +MarkFailed(reason)
+    }
+    class PaymentStatus {
+        <<sealed record>>
+        Pending
+        Succeeded
+        Failed
+    }
+    class PaymentCompletedEvent {
+        +OrderId: Guid
+        +PaymentId: Guid
+        +Amount: decimal
+        +ReceiptUrl: string
+        +Lines: List~OrderLineItem~
+    }
+
+    %% ── Inventory BC ──────────────────
+    class Stock {
+        +Id: StockId
+        +ProductId: ProductRef
+        +Available: int
+        +Reserved: int
+        +RowVersion: byte[]
+        +Open(productRef, init) Stock$
+        +Deduct(qty)
+        +Reserve(qty)
+        +Replenish(qty)
+    }
+    class InventoryDeductedEvent {
+        +OrderId: Guid
+        +PaymentId: Guid
+        +Items: List~DeductedItem~
+    }
+
+    Order ..|> IAggregateRoot
+    Payment ..|> IAggregateRoot
+    Stock ..|> IAggregateRoot
+
+    OrderEvent ..|> IDomainEvent
+    OrderCreatedEvent --|> IntegrationEvent
+    PaymentCompletedEvent --|> IntegrationEvent
+    InventoryDeductedEvent --|> IntegrationEvent
+
+    Order o-- "1..n" OrderLine
+    Order *-- "1" OrderStatus
+    Order o-- "1" Money : TotalAmount
+    OrderLine o-- "1" Money : UnitPrice
+    ProductEntity o-- "1" Money : Price
+    Payment *-- "1" PaymentStatus
+    Payment o-- "1" Money : Amount
+
+    Order ..> OrderEvent : raises
+    OrderEvent ..> OrderCreatedEvent : mapped to via\nOrderDomainEventMapper
+```
+
+**讀圖重點**：
+- `Order`、`Payment`、`Stock` 都實作 `IAggregateRoot` — 都是各 BC 的一致性邊界
+- `OrderStatus` / `PaymentStatus` 是 **sealed record 階層**（密封代數型別），
+  狀態機由 compile-time 強制窮舉
+- `OrderEvent`（內部 Domain Event）跟 `OrderCreatedEvent`（對外 Integration
+  Event）是 **兩件不同的事**，由 `OrderDomainEventMapper` 翻譯
+- Payment BC 用 `OrderRef`、Inventory BC 用 `ProductRef` — 兩個 BC 都不直接
+  認識另一 BC 的完整模型，只認 ID
+
+---
+
+### 3. ER Diagram — 資料庫 Schema 隔離
+
+三個 BC 共用一個 PostgreSQL 實例，**用 schema 而非 database 分隔**。每個 schema
+的 migration history 各自獨立。
+
+```mermaid
+erDiagram
+    %% ════ product schema ═══════════════════════════════
+    ORDERS {
+        uuid id PK
+        uuid buyer_id
+        varchar status_type "Created/Paid/Completed/..."
+        timestamp status_at
+        uuid payment_id "nullable，狀態=Paid 時填"
+        varchar status_reason "nullable，Cancel/Refund 用"
+        decimal total_amount "18,2 - Money 拆出"
+        varchar total_currency "3 - Money 拆出"
+    }
+    ORDER_LINES {
+        uuid OrderId PK,FK
+        int LineNumber PK
+        uuid ProductId
+        int Quantity
+        decimal unit_price_amount "18,2"
+        varchar unit_price_currency "3"
+    }
+    PRODUCTS {
+        uuid id PK
+        varchar sku UK "unique index"
+        varchar name
+        varchar description
+        varchar image_object_key "nullable"
+        decimal price_amount "18,2"
+        varchar price_currency "3"
+    }
+    PRODUCT_OUTBOX_MESSAGES {
+        uuid id PK
+        varchar event_type "256"
+        text payload "JSON"
+        timestamp created_at
+        timestamp processed_at "nullable，indexed"
+        int attempts
+        text last_error "nullable"
+    }
+
+    %% ════ payment schema ═══════════════════════════════
+    PAYMENTS {
+        uuid id PK
+        uuid order_id "OrderRef，無 FK 跨 schema"
+        varchar idempotency_key UK "unique index"
+        varchar status_type "Pending/Succeeded/Failed"
+        timestamp status_at
+        varchar status_reason "nullable"
+        varchar receipt_object_key "nullable，MinIO key"
+        decimal amount_value "18,2"
+        varchar amount_currency "3"
+    }
+    PAYMENT_OUTBOX_MESSAGES {
+        uuid id PK
+        varchar event_type
+        text payload
+        timestamp created_at
+        timestamp processed_at "nullable，indexed"
+        int attempts
+        text last_error "nullable"
+    }
+
+    %% ════ inventory schema ═══════════════════════════════
+    STOCKS {
+        uuid id PK
+        uuid product_id UK "unique，ProductRef"
+        int available
+        int reserved
+        bytea row_version "EF concurrency token"
+    }
+
+    ORDERS ||--|{ ORDER_LINES : "owns"
+```
+
+**Schema 隔離的關鍵設計**：
+
+| 設計 | 為何 |
+|------|------|
+| **每個 BC 一個 schema**（`product` / `payment` / `inventory`） | 各 BC 的 EF migration 互不干擾 |
+| **跨 schema 沒有 FK** | `PAYMENTS.order_id` 只是 OrderRef 而不是 FK — 未來把 Payment 拆出去成微服務時，跨服務本來就不能有 FK |
+| **每個 BC 自己的 outbox 表** | `PRODUCT_OUTBOX_MESSAGES`、`PAYMENT_OUTBOX_MESSAGES` 各自獨立 — 每個 BC 的事件派送獨立失敗、獨立重試 |
+| **Money 拆成兩欄**（amount + currency） | EF Core 的 `OwnsOne` 對應，**幣別不能丟** |
+| **STOCKS.row_version** | EF 樂觀鎖 — Redis 鎖是第一道防線，DB 是第二道 |
+| **PAYMENTS.idempotency_key unique** | 應用層查到就回傳；萬一 race condition 漏網，DB 也擋 |
+
+> **未來拆微服務的路徑**：今天的 schema 邊界就是明天的服務邊界。把 `payment`
+> schema 搬到獨立的 PostgreSQL 實例 → 改 `appsettings` 連線字串 → Payment 模組
+> 變獨立服務 — Domain 程式碼一行不用改。
 
 ---
 
