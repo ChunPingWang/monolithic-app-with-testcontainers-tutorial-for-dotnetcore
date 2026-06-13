@@ -1,4 +1,4 @@
-# 用 DDD 把單體應用做漂亮 — 一份可執行的教學
+# dot Net Core 單體應用 — Testcontainers 學習專案
 
 > **這份程式碼在教四件事：**
 >
